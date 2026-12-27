@@ -23,7 +23,9 @@ if (typeof THREE === 'undefined') { console.error('[WH3D] ไม่พบ three.
      LF = ล่าง-หน้า   LB = ล่าง-หลัง   UF = บน-หน้า   UB = บน-หลัง   (ซ้อนกัน 7 ซ้อน 7 และหน้า/หลัง)
      ชื่อกล่อง เช่น LF3 = ล่าง-หน้า ตำแหน่งที่ 3 (ตำแหน่ง 1 = ซ้ายสุดเมื่อยืนหันหน้าเข้าแล็ค)
    ====================================================================== */
-const KEY = 'hd_wh3d_v1';
+const KEY = 'hd_wh3d_v1', CURK = 'hd_wh3d_cur';
+const WHS = [['bkk', 'กทม.'], ['tsg', 'ทุ่งสง']], WHN = { bkk: 'คลัง กทม.', tsg: 'คลังทุ่งสง' };   /* 2 คลัง: ผังแยกกัน */
+const EMPTYC = 0xd9e2f0;   /* สีกล่องว่าง (ไม่ซ้ำกับสีสถานะใดๆ) */
 const N = 7, W = 120, D = 50, H = 200, Y0 = 6, PITCH = W / N, MAXT = 6;
 const BW = 15.4, BD = 21, HB = 17, HF = 8, RB = 18, ZF = 12.5, ZB = -12.5;   /* ขนาดกล่อง / ระยะยกชั้นบน / ตำแหน่งลึกของแถวหน้า-หลัง */
 const GROUPS = ['UB', 'UF', 'LB', 'LF'];   /* เรียงจากบน-หลังไปล่าง-หน้า */
@@ -43,15 +45,17 @@ const pad2 = n => String(n).padStart(2, '0');
 /* ===== เก็บผัง (GM storage + localStorage) ===== */
 const gmGet = (k, d) => { try { return typeof GM_getValue === 'function' ? GM_getValue(k, d) : d; } catch (e) { return d; } };
 const gmSet = (k, v) => { try { if (typeof GM_setValue === 'function') GM_setValue(k, v); } catch (e) {} };
-function loadState() {
+function loadStore() {
   let s = gmGet(KEY, null);
   if (!s) { try { s = localStorage.getItem(KEY); } catch (e) {} }
   if (typeof s === 'string') { try { s = JSON.parse(s); } catch (e) { s = null; } }
-  return s && s.racks ? s : { racks: {} };
+  if (s && s.whs) return s;
+  if (s && s.racks) return { whs: { bkk: s, tsg: { racks: {} } }, qf: {} };   /* ผังเดิม (คลังเดียว) -> ย้ายเข้า กทม. */
+  return { whs: { bkk: { racks: {} }, tsg: { racks: {} } }, qf: {} };
 }
 /* แปลงข้อมูลจากเวอร์ชันเก่า: F1-7/B1-7 อยู่ที่เดิม, LF/LB (ซ้าย) -> F/B 1-7, RF/RB (ขวา) -> F/B 8-14 */
 function migrate(s) {
-  s.snap = s.snap || 10; s.perRow = s.perRow || 3; if (s.lockShelf === undefined) s.lockShelf = true;
+  s.snap = s.snap || 10; s.perRow = s.perRow || 3; if (s.lockShelf === undefined) s.lockShelf = true; s.hist = s.hist || {};
   for (const r of Object.keys(s.racks)) {
     const R = s.racks[r]; R.tiers = Math.min(MAXT, Math.max(1, R.tiers || 5)); R.shelves = R.shelves || {};
     for (const t of Object.keys(R.shelves)) {
@@ -70,8 +74,18 @@ function migrate(s) {
   }
   return s;
 }
-let state = migrate(loadState());
-function saveLocal() { const j = JSON.stringify(state); gmSet(KEY, j); try { localStorage.setItem(KEY, j); } catch (e) {} }
+function migrateStore(s) {
+  if (s && !s.whs && s.racks) s = { whs: { bkk: s, tsg: { racks: {} } }, qf: {} };   /* ผังรุ่นเก่า (คลังเดียว) -> กทม. */
+  s.v = 4; s.whs = s.whs || {}; s.qf = s.qf || {};
+  for (const [k] of WHS) s.whs[k] = migrate(s.whs[k] && s.whs[k].racks ? s.whs[k] : { racks: {} });
+  return s;
+}
+let store = migrateStore(loadStore());
+let curWh = (() => { try { const c = localStorage.getItem(CURK); return c && store.whs[c] ? c : 'bkk'; } catch (e) { return 'bkk'; } })();
+let state = store.whs[curWh];   /* state = ผังของคลังที่กำลังดู (store.whs[curWh]) */
+function setStore(s) { store = migrateStore(s); state = store.whs[curWh]; applyWh(); }
+function useWh(k) { curWh = k; state = store.whs[k]; try { localStorage.setItem(CURK, k); } catch (e) {} applyWh(); }
+function saveLocal() { const j = JSON.stringify(store); gmSet(KEY, j); try { localStorage.setItem(KEY, j); } catch (e) {} }
 function save() { saveLocal(); if (typeof cloudOn === 'function' && cloudOn()) schedulePush(); }
 
 /* ======================================================================
@@ -116,7 +130,9 @@ function norm(p) {
   }
   if (img && !/^(https?:|data:|\/\/)/i.test(img)) img = location.origin + (img[0] === '/' ? '' : '/') + img;
   src.img = kI;
-  return { sku, spn, name, qty: isFinite(qty) ? qty : 0, min, max, img, _h: (sku + ' ' + spn + ' ' + name).toLowerCase(), _src: src };
+  const qtyW = {};   /* จำนวนแยกคลัง (ถ้าตั้งชื่อฟิลด์ไว้ใน ⚙ ตั้งค่าคลัง) */
+  for (const [wk] of WHS) { const path = store.qf && store.qf[wk]; if (!path) continue; let sum = 0, any = false; for (const kk of path.split(',')) { const v = f[kk.trim()]; if (isNum(v)) { sum += Number(v); any = true; } } if (any) qtyW[wk] = sum; }
+  return { sku, spn, name, qty: isFinite(qty) ? qty : 0, qtyT: isFinite(qty) ? qty : 0, qtyW, min, max, img, _h: (sku + ' ' + spn + ' ' + name).toLowerCase(), _src: src };
 }
 function authHeaders() {
   let t = null; try { t = localStorage.getItem('hedong_v1_auth_token'); } catch (e) {}
@@ -124,11 +140,16 @@ function authHeaders() {
   const h = { Accept: 'application/json' }; if (t) h.Authorization = 'Bearer ' + t; return h;
 }
 function indexParts(arr) {
-  parts = arr;
+  parts = arr; parts.forEach(p => { if (p.qtyT === undefined) p.qtyT = p.qty; });
   parts.sort((a, b) => (a.sku || a.spn).localeCompare(b.sku || b.spn, 'en', { numeric: true }));
   bySku = new Map(); bySpn = new Map();
   parts.forEach(p => { if (p.sku) bySku.set(p.sku.toLowerCase(), p); if (p.spn) bySpn.set(p.spn.toLowerCase(), p); });
+  applyWh();
 }
+/* จำนวนของคลังที่กำลังดู: ถ้าตั้งฟิลด์แยกคลังไว้ใช้ค่านั้น ไม่งั้นเป็นยอดรวมทุกคลัง */
+function applyWh() { for (const p of parts) { const w = p.qtyW && p.qtyW[curWh]; p.qty = w != null ? w : (p.qtyT != null ? p.qtyT : p.qty); } }
+const qtyIn = (p, wk) => { const w = p.qtyW && p.qtyW[wk]; return w != null ? w : (p.qtyT != null ? p.qtyT : p.qty); };
+const whQtyOn = () => !!(store.qf && store.qf[curWh]) && parts.some(p => p.qtyW && p.qtyW[curWh] != null);
 async function loadParts() {
   setStatus('กำลังโหลดข้อมูลสินค้า...');
   const hd = authHeaders(); let page = 1, pages = 1; const all = [], seen = new Set();
@@ -152,10 +173,11 @@ async function loadParts() {
 }
 const findPart = c => { const k = String(c).trim().toLowerCase(); return bySku.get(k) || bySpn.get(k) || null; };
 const keyOf = c => { const p = findPart(c); return (p ? (p.sku || p.spn) : String(c).trim()).toLowerCase(); };
-function status(p) {
-  if (p.qty <= 0) return 'out';
-  if (p.min != null && p.qty < p.min) return 'low';
-  if (p.max != null && p.qty > p.max) return 'over';
+function status(p, q) {
+  if (q == null) q = p.qty;
+  if (q <= 0) return 'out';
+  if (p.min != null && q < p.min) return 'low';
+  if (p.max != null && q > p.max) return 'over';
   return (p.min != null || p.max != null) ? 'ok' : 'none';
 }
 function agg(codes) {   /* หลายรหัสในกล่องเดียว: ใช้สถานะที่แย่ที่สุด */
@@ -204,14 +226,14 @@ async function remoteRev() { const a = await (await cloudReq('wh_state?id=eq.mai
 async function cloudPullState() {
   const a = await (await cloudReq('wh_state?id=eq.main&select=data,rev')).json();
   if (!a.length) return false;
-  state = migrate(a[0].data); cloud.baseRev = +a[0].rev || 0; cloud.dirty = false; cloudSaveCfg(); cloudConflict = false;
-  saveLocal(); sel = null; ensurePos(); build(); fitAll(); renderAll(); updateLockBtn(); return true;
+  setStore(a[0].data); cloud.baseRev = +a[0].rev || 0; cloud.dirty = false; cloudSaveCfg(); cloudConflict = false;
+  saveLocal(); sel = null; ensurePos(); if (glReady) makeGrid(); build(); fitAll(); renderAll(); updateLockBtn(); return true;
 }
 async function cloudPushState(force) {
   const rr = await remoteRev();
   if (!force && rr > (cloud.baseRev || 0)) { cloudConflict = true; setStatus('⚠ ผังบนคลาวด์ใหม่กว่า'); toast('ผังบนคลาวด์ถูกแก้จากเครื่องอื่น กดปุ่ม ☁ เพื่อเลือก "ดึงจากคลาวด์" หรือ "ทับด้วยเครื่องนี้"'); return false; }
   const rev = Date.now();
-  await cloudReq('wh_state', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 'main', data: state, rev, updated_at: new Date().toISOString() }) });
+  await cloudReq('wh_state', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 'main', data: store, rev, updated_at: new Date().toISOString() }) });
   cloud.baseRev = rev; cloud.dirty = false; cloudConflict = false; cloudSaveCfg(); setStatus('☁ บันทึกผังแล้ว'); return true;
 }
 function schedulePush() {
@@ -220,14 +242,14 @@ function schedulePush() {
 }
 async function cloudPushParts() {
   if (!parts.length) throw new Error('ยังไม่มีข้อมูลสินค้า');
-  const rows = parts.map(p => [p.sku, p.spn, p.name, p.qty, p.min, p.max, p.img]);
+  const rows = parts.map(p => [p.sku, p.spn, p.name, p.qtyT != null ? p.qtyT : p.qty, p.min, p.max, p.img, p.qtyW && Object.keys(p.qtyW).length ? p.qtyW : 0]);
   await cloudReq('wh_parts', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 'main', data: { t: Date.now(), rows }, updated_at: new Date().toISOString() }) });
   setStatus('☁ อัปโหลดข้อมูลสินค้า ' + rows.length + ' รหัสแล้ว');
 }
 async function cloudPullParts() {
   const a = await (await cloudReq('wh_parts?id=eq.main&select=data')).json();
   if (!a.length) return false;
-  indexParts(a[0].data.rows.map(x => ({ sku: x[0] || '', spn: x[1] || '', name: x[2] || '', qty: +x[3] || 0, min: x[4], max: x[5], img: x[6] || '', _h: ((x[0] || '') + ' ' + (x[1] || '') + ' ' + (x[2] || '')).toLowerCase(), _src: {} })));
+  indexParts(a[0].data.rows.map(x => ({ sku: x[0] || '', spn: x[1] || '', name: x[2] || '', qty: +x[3] || 0, qtyT: +x[3] || 0, qtyW: x[7] || {}, min: x[4], max: x[5], img: x[6] || '', _h: ((x[0] || '') + ' ' + (x[1] || '') + ' ' + (x[2] || '')).toLowerCase(), _src: {} })));
   cloud.partsT = a[0].data.t; cloudSaveCfg(); setStatus('ข้อมูลสินค้า ' + parts.length + ' รหัส · อัปเดต ' + new Date(a[0].data.t).toLocaleString('th-TH')); return true;
 }
 async function cloudSync() {   /* เรียกตอนเปิด/กลับมาที่หน้าจอ: ส่งของที่ค้าง หรือดึงผังที่ใหม่กว่า */
@@ -245,9 +267,10 @@ async function cloudSync() {   /* เรียกตอนเปิด/กลั
 function rackIdx() { return Object.keys(state.racks).sort((a, b) => a - b); }
 function getT(r, t) { const R = state.racks[r]; R.shelves = R.shelves || {}; return R.shelves[t] || (R.shelves[t] = { bins: {}, open: [] }); }
 function listOf(r, t, slot) { const T = getT(r, t); return slot ? T.bins[slot] : T.open; }
-function* locs() {   /* ทุกตำแหน่งที่มีรหัสอยู่ */
-  for (const r of rackIdx()) {
-    const R = state.racks[r];
+function* locs(S) {   /* ทุกตำแหน่งที่มีรหัสอยู่ (S = ผังของคลังอื่นได้ ไม่ใส่ = คลังที่ดูอยู่) */
+  S = S || state;
+  for (const r of Object.keys(S.racks).sort((a, b) => a - b)) {
+    const R = S.racks[r];
     for (let t = 1; t <= R.tiers; t++) {
       const T = R.shelves && R.shelves[t]; if (!T) continue;
       for (const s in T.bins) if (T.bins[s].length) yield { r, t, slot: s, codes: T.bins[s] };
@@ -349,7 +372,7 @@ function putCodes(r, t, slot, tokens) {
     if (!p && parts.length) { bad.push(raw); continue; }
     const code = p ? (p.sku || p.spn) : raw;
     if (list.some(c => keyOf(c) === keyOf(code))) { dup++; continue; }
-    list.push(code); added++;
+    list.push(code); added++; if (state.hist) delete state.hist[keyOf(code)];
   }
   return { added, dup, bad };
 }
@@ -358,7 +381,8 @@ function addCodes(s, str) {
   const res = putCodes(s.r, s.t, s.slot, tokens);
   commit();
   const inp = $('#codeIn'); if (inp) inp.focus();
-  toast((res.added ? 'เพิ่ม ' + res.added + ' รหัส' : 'ไม่มีรหัสที่เพิ่ม') + (res.dup ? ' · ซ้ำ ' + res.dup : '') + (res.bad.length ? ' · ไม่พบ: ' + res.bad.join(', ') : ''));
+  const zero = tokens.map(findPart).filter(p => p && p.qty <= 0).length;
+  toast((res.added ? 'เพิ่ม ' + res.added + ' รหัส' : 'ไม่มีรหัสที่เพิ่ม') + (res.dup ? ' · ซ้ำ ' + res.dup : '') + (res.bad.length ? ' · ไม่พบ: ' + res.bad.join(', ') : '') + (zero && state.autoEject !== false ? ' · ⚠ ' + zero + ' รหัสจำนวน 0 จะถูกดีดออกเมื่อรีเฟรชข้อมูล' : ''));
 }
 function removeCode(s, code) {
   const list = listOf(s.r, s.t, s.slot); if (!list) return;
@@ -416,6 +440,105 @@ function importTable(text) {
   return rep;
 }
 
+/* ---- ของหมด: ดีดออกจากชั้นอัตโนมัติ แต่จำตำแหน่งเดิมไว้ใน state.hist ---- */
+function autoEject() {
+  if (state.autoEject === false || !parts.length || !parts.some(p => p.qty > 0)) return 0;   /* กันกรณีอ่านจำนวนผิดทั้งระบบ (ทุกรหัสเป็น 0) */
+  const hist = state.hist = state.hist || {}, now = Date.now(); let n = 0;
+  for (const l of [...locs()]) {
+    const list = l.codes;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const p = findPart(list[i]);
+      if (p && p.qty <= 0) { const code = list.splice(i, 1)[0]; hist[keyOf(code)] = { code, r: l.r, t: l.t, slot: l.slot || null, at: now }; n++; }
+    }
+  }
+  if (n) save();
+  return n;
+}
+function histOf(p) { return state.hist && state.hist[(p.sku || p.spn).toLowerCase()]; }
+function ejectedList() {   /* ที่ถูกดีดออกและยังไม่มีของ/ยังไม่ได้วางกลับ */
+  const placed = placedKeys(), out = [];
+  for (const k in (state.hist || {})) { if (placed.has(k)) continue; const h = state.hist[k], p = findPart(h.code); out.push({ h, p, still: p ? p.qty <= 0 : true }); }
+  return out.sort((a, b) => b.h.at - a.h.at);
+}
+function* emptyBins() {   /* กล่องว่างตามลำดับ แล็ค > ชั้น > ล่างหน้า, ล่างหลัง, บนหน้า, บนหลัง > ตำแหน่ง */
+  for (const r of rackIdx()) {
+    const R = state.racks[r];
+    for (let t = 1; t <= R.tiers; t++) {
+      const T = R.shelves && R.shelves[t]; if (!T) continue;
+      for (const g of ['LF', 'LB', 'UF', 'UB']) for (let n = 1; n <= N; n++) { const k = g + n; if (T.bins[k] && !T.bins[k].length) yield { r, t, slot: k }; }
+    }
+  }
+}
+function placeAt(code, loc) {   /* วางรหัสลงตำแหน่ง (ถ้าตำแหน่งนั้นยังไม่มีกล่องจะสร้างกล่องให้) */
+  if (!state.racks[loc.r]) return false;
+  const T = getT(loc.r, loc.t); if (loc.slot && !T.bins[loc.slot]) T.bins[loc.slot] = [];
+  const res = putCodes(loc.r, loc.t, loc.slot || null, [code]); return res.added > 0 || res.dup > 0;
+}
+const needPlace = () => { const placed = placedKeys(); return parts.filter(p => p.qty > 0 && !placed.has((p.sku || p.spn).toLowerCase())); };
+function planAuto() {   /* แผนจัดลงอัตโนมัติ: กลับที่เดิมถ้ากล่องยังอยู่ ไม่งั้นลงกล่องว่างถัดไป */
+  const empties = [...emptyBins()], used = new Set(), plan = [], left = [];
+  for (const p of needPlace()) {
+    const code = p.sku || p.spn, h = histOf(p); let loc = null;
+    if (h && state.racks[h.r] && h.t <= state.racks[h.r].tiers && (!h.slot || getT(h.r, h.t).bins[h.slot])) loc = { r: h.r, t: h.t, slot: h.slot };
+    else { while (empties.length && used.has(empties[0].r + '|' + empties[0].t + '|' + empties[0].slot)) empties.shift(); if (empties.length) loc = empties.shift(); }
+    if (loc) { used.add(loc.r + '|' + loc.t + '|' + loc.slot); plan.push({ code, loc }); } else left.push(code);
+  }
+  return { plan, left };
+}
+
+/* ======================================================================
+   สร้างไฟล์ Excel (.xlsx) เอง ไม่พึ่งไลบรารี: zip แบบไม่บีบอัด + XML ตามมาตรฐาน OOXML
+   sheets = [{ name, rows:[[...],...], widths:[...] }]  แถวแรก = หัวตาราง (ตัวหนา + ตรึง + ฟิลเตอร์)
+   ====================================================================== */
+const CRCT = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(b) { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRCT[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+function zipStore(files) {
+  const enc = new TextEncoder(), parts = [], cd = []; let off = 0;
+  const u16 = n => [n & 255, (n >> 8) & 255], u32 = n => [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255];
+  for (const f of files) {
+    const nm = enc.encode(f.name), crc = crc32(f.data), sz = f.data.length;
+    const lh = new Uint8Array([0x50, 0x4b, 3, 4, ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(sz), ...u32(sz), ...u16(nm.length), ...u16(0), ...nm]);
+    cd.push(new Uint8Array([0x50, 0x4b, 1, 2, ...u16(20), ...u16(20), ...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(crc), ...u32(sz), ...u32(sz), ...u16(nm.length), ...u16(0), ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off), ...nm]));
+    parts.push(lh, f.data); off += lh.length + sz;
+  }
+  const cdSize = cd.reduce((a, x) => a + x.length, 0);
+  const end = new Uint8Array([0x50, 0x4b, 5, 6, ...u16(0), ...u16(0), ...u16(files.length), ...u16(files.length), ...u32(cdSize), ...u32(off), ...u16(0)]);
+  return new Blob([...parts, ...cd, end], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+}
+const xe = s => String(s).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const colL = i => { let s = ''; i++; while (i > 0) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = Math.floor((i - 1) / 26); } return s; };
+function makeXlsx(sheets) {
+  const enc = new TextEncoder(), X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n', files = [];
+  const add = (name, text) => files.push({ name, data: enc.encode(text) });
+  const nm = [], used = new Set();
+  sheets.forEach((s, i) => { let n = String(s.name).replace(/[\[\]:*?\/\\]/g, ' ').slice(0, 31) || 'Sheet' + (i + 1); while (used.has(n.toLowerCase())) n = n.slice(0, 28) + '_' + (i + 1); used.add(n.toLowerCase()); nm.push(n); });
+  add('[Content_Types].xml', X + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    sheets.map((s, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') + '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>');
+  add('_rels/.rels', X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+  add('xl/workbook.xml', X + '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + nm.map((n, i) => `<sheet name="${xe(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('') + '</sheets></workbook>');
+  add('xl/_rels/workbook.xml.rels', X + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + sheets.map((s, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('') + `<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`);
+  add('xl/styles.xml', X + '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Tahoma"/></font><font><b/><sz val="11"/><name val="Tahoma"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFDCE6F5"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>');
+  sheets.forEach((s, i) => {
+    const nc = Math.max(...s.rows.map(r => r.length)), last = colL(nc - 1) + s.rows.length;
+    let x = X + '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:' + last + '"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/>';
+    if (s.widths) x += '<cols>' + s.widths.map((w, j) => `<col min="${j + 1}" max="${j + 1}" width="${w}" customWidth="1"/>`).join('') + '</cols>';
+    x += '<sheetData>';
+    s.rows.forEach((row, ri) => {
+      x += `<row r="${ri + 1}">`;
+      row.forEach((v, ci) => {
+        if (v === '' || v == null) return;
+        const ref = colL(ci) + (ri + 1), st = ri === 0 ? ' s="1"' : '';
+        if (typeof v === 'number' && isFinite(v) && ri > 0) x += `<c r="${ref}"${st}><v>${v}</v></c>`;
+        else x += `<c r="${ref}"${st} t="inlineStr"><is><t xml:space="preserve">${xe(v)}</t></is></c>`;
+      });
+      x += '</row>';
+    });
+    x += '</sheetData><autoFilter ref="A1:' + last + '"/></worksheet>';
+    add(`xl/worksheets/sheet${i + 1}.xml`, x);
+  });
+  return zipStore(files);
+}
+
 /* ======================================================================
    หน้าจอ (Shadow DOM เพื่อไม่ชนกับสไตล์ของเว็บ)
    ====================================================================== */
@@ -439,7 +562,7 @@ button.dng{border-color:#b33;color:#ff9a9a}
 button.warn{border-color:#d33;color:#ffb3b3}
 #bLock.on{background:#b45309;border-color:#b45309}
 #bLayout.on{background:#1d4ed8;border-color:#1d4ed8}
-#st{color:#9fb0cc;font-size:12px;margin-left:auto}
+#st{color:#9fb0cc;font-size:12px;margin-left:auto;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #menu{display:none;position:absolute;right:70px;top:46px;background:#16213b;border:1px solid #33456b;border-radius:8px;padding:6px;z-index:20;flex-direction:column;gap:4px;min-width:230px}
 #menu.on{display:flex}#menu button{text-align:left;display:block}#menu button.mobonly{display:none}
 #main{flex:1;display:flex;min-height:0}
@@ -479,11 +602,18 @@ pre{white-space:pre-wrap;font-size:11px;background:#0b1220;padding:8px;border-ra
 .tc.no{background:#1c2946;color:#6f86b3;border:1px dashed #33456b}
 .tc.on{outline:3px solid #ff2d95}
 canvas{touch-action:none}
+#whSw{display:flex;gap:0;border:1px solid #33456b;border-radius:8px;overflow:hidden}
+#whSw button{border:0;border-radius:0;padding:6px 12px;background:#16213b;font-weight:600}
+#whSw button.on{background:#0e7490;color:#fff}
+#whSw button[data-wh=tsg].on{background:#b45309}
+.no{color:#7f93b8;font-size:11px;font-weight:400}
+#left .it{content-visibility:auto;contain-intrinsic-size:auto 72px}
+.it .acts button{padding:4px 7px}
 .mobonly{display:none}
 @media (max-width:860px){
  .mobonly{display:inline-block}
  #menu button.mobonly{display:block}
- #top{padding:6px;gap:5px}#top b{display:none}#st{display:none}
+ #top{padding:6px;gap:5px}#top b{display:none}#st{display:none}#whSw button{padding:8px 9px;font-size:13px}
  button{padding:8px 10px;font-size:13px}
  #q{min-width:90px;max-width:none;flex:1 1 90px}
  .tx{display:none}
@@ -516,7 +646,7 @@ code{background:#0b1220;padding:1px 6px;border-radius:5px}
 <button id="fab">🗺 แผนที่คลัง 3D</button>
 <div id="ov">
  <div id="top">
-  <button id="bList" class="mobonly" title="รายการรหัสที่ยังไม่ลงตำแหน่ง">☰</button><b>แผนที่คลัง 3D</b>
+  <button id="bList" class="mobonly" title="รายการรหัสที่ยังไม่ลงตำแหน่ง">☰</button><b>แผนที่คลัง 3D</b><div id="whSw"></div>
   <input id="q" type="text" placeholder="ค้นหา SKU / SAP / ชื่อ (ไฮไลต์ในผัง)">
   <button id="bRack" class="pri">+<span class="tx"> สร้างแล็ค</span></button>
   <button id="bLayout">✥<span class="tx"> จัดวางแล็ค</span></button>
@@ -534,7 +664,10 @@ code{background:#0b1220;padding:1px 6px;border-radius:5px}
    <button class="mobonly" data-cact="timport">📥 นำเข้าตาราง</button>
    <button class="mobonly" data-act="help">? วิธีใช้</button>
    <button data-act="load">⟳ รีเฟรชข้อมูลจาก hedongtech.com</button>
-   <button data-act="expcsv">ส่งออกตำแหน่งเป็น CSV (เปิดใน Excel)</button>
+   <button data-act="expxlsx">📊 ส่งออก Excel (.xlsx)</button>
+   <button data-act="expcsv">ส่งออกตำแหน่งเป็น CSV</button>
+   <button data-act="whset">⚙ ตั้งค่าจำนวนแยกคลัง</button>
+   <button data-act="toggleeject" id="mEject">ดีดของหมดออกจากชั้นอัตโนมัติ: เปิด</button>
    <button data-act="expjson">บันทึกสำรองผัง (ไฟล์ JSON)</button>
    <button data-act="impjson">นำเข้าไฟล์สำรอง (JSON)</button>
    <button data-act="diag">ตรวจข้อมูลที่ดึงมา</button>
@@ -567,7 +700,7 @@ const qv = () => $('#q').value.trim().toLowerCase();
 function setStatus(t) { $('#st').textContent = t; }
 let toastT; function toast(m) { const e = $('#toast'); e.textContent = m; e.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => e.style.display = 'none', 4200); }
 ['keydown', 'keyup', 'keypress'].forEach(t => host.addEventListener(t, e => e.stopPropagation()));   /* กันปุ่มลัดของเว็บ hedongtech แย่งคีย์บอร์ด */
-$('#legend').innerHTML = Object.keys(STAT).map(k => `<span><i style="background:${hex(STAT[k].c)}"></i>${STAT[k].t}</span>`).join('') + '<span><i style="background:#ffd400"></i>ผลค้นหา</span><span>⚠ = หมด</span><span><i style="background:#1f55e0"></i>กล่องว่าง</span>';
+$('#legend').innerHTML = Object.keys(STAT).map(k => `<span><i style="background:${hex(STAT[k].c)}"></i>${STAT[k].t}</span>`).join('') + '<span><i style="background:#ffd400"></i>ผลค้นหา</span><span>⚠ = หมด</span><span><i style="background:' + hex(EMPTYC) + ';border:1px solid #fff6"></i>กล่องว่าง</span>';
 function modal(html) { $('#mdb').innerHTML = html; $('#md').classList.add('on'); }
 function closeModal() { $('#md').classList.remove('on'); }
 
@@ -576,7 +709,9 @@ function closeModal() { $('#md').classList.remove('on'); }
    ====================================================================== */
 let renderer, scene, cam, world, ray, selH, gridG, raf = 0, glReady = false, dirty = true, lastKey = '';
 let pickables = [], binPick = [], rackBoxes = [], rackGroups = {};
-let th = 0.3, ph = 1.2, rad = 600, tg, tgG, radG = 600, layoutMode = false, drag = null, sel = null;
+let fadeL = [], vp = null;
+const PH0 = Math.PI / 4;   /* มุมเริ่มต้น 45° มองลงไป */
+let th = 0.3, ph = PH0, rad = 600, tg, tgG, radG = 600, layoutMode = false, drag = null, sel = null;
 let gInset, slopeA, gBin, gSlab, gShelf, gPost, gFoot, gArrow, gSticker, mFrame, mShelf, mSticker;
 const matC = {};
 const mat = (c, op, em) => { op = op == null ? 1 : op; em = em || 0; const k = c + '_' + op + '_' + em; return matC[k] || (matC[k] = new THREE.MeshLambertMaterial({ color: c, transparent: op < 1, opacity: op, emissive: em })); };
@@ -633,14 +768,14 @@ function initGL() {
   ray = new THREE.Raycaster(); tg = new THREE.Vector3(); tgG = new THREE.Vector3();
   const stage = $('#stage');
   new ResizeObserver(() => { const w = stage.clientWidth, h = stage.clientHeight; if (!w || !h) return; renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); dirty = true; }).observe(stage);
-  let down = null, moved = 0, hoverBusy = false; const ptrs = new Map(); let pinch = 0;
+  let down = null, moved = 0, hoverBusy = false; const ptrs = new Map(); let pinch = 0, pmid = null;
   const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), pt = new THREE.Vector3();
   const setRay = e => { const r = cv.getBoundingClientRect(); ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), cam); };
   const floorPt = (e, pl) => { setRay(e); return ray.ray.intersectPlane(pl || plane, pt) ? pt.clone() : null; };
   cv.addEventListener('contextmenu', e => e.preventDefault());
   cv.addEventListener('pointerdown', e => {
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (ptrs.size === 2) { const v = [...ptrs.values()]; pinch = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y); down = null; drag = null; return; }
+    if (ptrs.size === 2) { const v = [...ptrs.values()]; pinch = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y); pmid = { x: (v[0].x + v[1].x) / 2, y: (v[0].y + v[1].y) / 2 }; down = null; drag = null; return; }
     cv.focus(); cv.setPointerCapture(e.pointerId); $('#tip').style.display = 'none';
     if (layoutMode && e.button === 0 && !e.shiftKey) {
       setRay(e); const hit = ray.intersectObjects(rackBoxes, false)[0];
@@ -653,7 +788,12 @@ function initGL() {
   });
   cv.addEventListener('pointermove', e => {
     if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (ptrs.size === 2) { const v = [...ptrs.values()], d = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y); if (pinch > 0 && d > 0) radG = Math.min(3000, Math.max(50, radG * pinch / d)); pinch = d; return; }
+    if (ptrs.size === 2) {   /* สองนิ้ว: ถ่าง/หุบ = ซูมเข้าหาจุดกึ่งกลางระหว่างนิ้ว, ลากสองนิ้ว = เลื่อนมุมมอง */
+      const v = [...ptrs.values()], d = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y), mx = (v[0].x + v[1].x) / 2, my = (v[0].y + v[1].y) / 2;
+      if (pmid) panBy(mx - pmid.x, my - pmid.y);
+      if (pinch > 0 && d > 0) zoomAt({ clientX: mx, clientY: my }, pinch / d);
+      pinch = d; pmid = { x: mx, y: my }; return;
+    }
     if (drag) {
       const p = floorPt(e, drag.pl); if (!p) return; const R = state.racks[drag.r];
       const nx = snapV(drag.sx + (p.x - drag.px)), ny = snapV(drag.sy - (p.z - drag.pz));
@@ -665,12 +805,10 @@ function initGL() {
       requestAnimationFrame(() => { hoverBusy = false; hover(e); }); return;
     }
     const dx = e.clientX - down.x, dy = e.clientY - down.y; down.x = e.clientX; down.y = e.clientY; moved += Math.abs(dx) + Math.abs(dy);
-    if (down.b === 2 || down.sh) {
-      const k = rad * 0.0014, rt = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0), up = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
-      tgG.addScaledVector(rt, -dx * k).addScaledVector(up, dy * k); tg.copy(tgG);
-    } else { th -= dx * 0.006; ph = Math.min(1.55, Math.max(0.15, ph - dy * 0.006)); }
+    if (down.b === 2 || down.sh) panBy(dx, dy);
+    else { th -= dx * 0.006; ph = Math.min(1.45, Math.max(0.2, ph - dy * 0.006)); }
   });
-  const endPtr = e => { ptrs.delete(e.pointerId); if (pinch) { if (!ptrs.size) pinch = 0; down = null; return true; } return false; };
+  const endPtr = e => { ptrs.delete(e.pointerId); if (pinch) { if (!ptrs.size) { pinch = 0; pmid = null; } down = null; return true; } return false; };
   cv.addEventListener('pointercancel', endPtr);
   cv.addEventListener('pointerup', e => {
     if (endPtr(e)) return;
@@ -682,24 +820,50 @@ function initGL() {
     const was = down; down = null; if (was && moved < 6 && was.b === 0) pickAt(e);
   });
   cv.addEventListener('pointerleave', () => { $('#tip').style.display = 'none'; });
-  cv.addEventListener('wheel', e => { e.preventDefault(); radG = Math.min(3000, Math.max(50, radG * (1 + e.deltaY * 0.0012))); }, { passive: false });
+  /* ซูมเข้า/ออกตามตำแหน่งเมาส์ (หรือกึ่งกลางสองนิ้ว): จุดใต้เมาส์อยู่ที่เดิมบนจอ, ไม่ลงต่ำกว่าพื้น */
+  function zoomAt(e, f) {
+    const nr = Math.min(3000, Math.max(70, radG * f)); f = nr / radG; if (Math.abs(f - 1) < 1e-4) return;
+    setRay(e); let P = null; const h = ray.intersectObjects(rackBoxes, false)[0];
+    if (h) P = h.point.clone(); else { const q = new THREE.Vector3(); if (ray.ray.intersectPlane(plane, q)) P = q; }
+    if (!P || P.distanceTo(cam.position) > 8000) P = tgG.clone();
+    tgG.set(P.x + (tgG.x - P.x) * f, Math.min(400, Math.max(0, P.y + (tgG.y - P.y) * f)), P.z + (tgG.z - P.z) * f); radG = nr;
+  }
+  function panBy(dx, dy) {   /* เลื่อนไปตามพื้น (ไม่ลอยขึ้น/จมลง) */
+    const k = rad * 0.0014, kf = k / Math.max(0.35, Math.cos(ph));
+    tgG.x += -dx * k * Math.cos(th) - dy * kf * Math.sin(th); tgG.z += dx * k * Math.sin(th) - dy * kf * Math.cos(th);
+    tg.copy(tgG);
+  }
+  cv.addEventListener('wheel', e => { e.preventDefault(); const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY; zoomAt(e, Math.exp(Math.max(-300, Math.min(300, dy)) * 0.0015)); }, { passive: false });
 }
 function frame() {   /* วาดเฉพาะตอนมีการเปลี่ยนแปลง (ประหยัดเครื่อง) */
   tg.lerp(tgG, 0.15); rad += (radG - rad) * 0.15;
   const key = [tg.x.toFixed(2), tg.y.toFixed(2), tg.z.toFixed(2), rad.toFixed(2), th.toFixed(3), ph.toFixed(3)].join();
   if (dirty || key !== lastKey) {
     lastKey = key; dirty = false;
-    cam.position.set(tg.x + rad * Math.sin(ph) * Math.sin(th), tg.y + rad * Math.cos(ph), tg.z + rad * Math.sin(ph) * Math.cos(th));
-    cam.lookAt(tg); renderer.render(scene, cam);
+    { const minC = (8 - tg.y) / rad; if (Math.cos(ph) < minC) ph = Math.acos(Math.min(1, Math.max(-1, minC))); }   /* กล้องไม่ต่ำกว่าพื้น */
+    cam.position.set(tg.x + rad * Math.sin(ph) * Math.sin(th), Math.max(8, tg.y + rad * Math.cos(ph)), tg.z + rad * Math.sin(ph) * Math.cos(th));
+    cam.lookAt(tg); cam.updateMatrixWorld(); scene.updateMatrixWorld();
+    if (fadeL.length) { vp = vp || new THREE.Vector3(); for (const o of fadeL) { o.s.getWorldPosition(vp); const t = Math.min(1, Math.max(0, (vp.distanceTo(cam.position) - o.n) / (o.f - o.n))); o.s.material.opacity = o.m + (0.95 - o.m) * t; } }   /* ป้ายจางลงเมื่อซูมเข้าใกล้ */
+    renderer.render(scene, cam);
   }
   raf = requestAnimationFrame(frame);
 }
 function fitAll() {
   if (!glReady) return;
-  const rs = rackIdx(); if (!rs.length) { tgG.set(0, 90, 0); radG = 420; th = 0.3; ph = 1.2; return; }
+  const rs = rackIdx(); if (!rs.length) { tgG.set(0, 70, 0); radG = 420; th = 0.3; ph = PH0; return; }
   let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
   rs.forEach(r => { const R = state.racks[r], f = footprint(R.x, R.y, R.rot || 0); x0 = Math.min(x0, f.x0); x1 = Math.max(x1, f.x1); y0 = Math.min(y0, f.y0); y1 = Math.max(y1, f.y1); });
-  tgG.set((x0 + x1) / 2, 90, -(y0 + y1) / 2); radG = Math.max(300, Math.max(x1 - x0, (y1 - y0) * 1.4) * 1.05 + 120); th = 0.3; ph = 1.2;
+  th = 0.3; ph = PH0; tgG.set((x0 + x1) / 2, 60, -(y0 + y1) / 2);
+  { /* หาระยะกล้องที่เห็นแล็คครบทุกตัวที่มุม 45° โดยฉายภาพจริง */
+    const st = $('#stage'), asp = st.clientWidth && st.clientHeight ? st.clientWidth / st.clientHeight : cam.aspect, tc = new THREE.PerspectiveCamera(45, asp, 1, 9000), cs = [];
+    for (const x of [x0, x1]) for (const y of [0, H + 40]) for (const z of [-y1, -y0]) cs.push(new THREE.Vector3(x, y, z));
+    let r = 250, fit = false;
+    for (; r < 6000; r *= 1.05) {
+      tc.position.set(tgG.x + r * Math.sin(ph) * Math.sin(th), tgG.y + r * Math.cos(ph), tgG.z + r * Math.sin(ph) * Math.cos(th)); tc.lookAt(tgG); tc.updateMatrixWorld();
+      if (cs.every(v => { const q = v.clone().project(tc); return Math.abs(q.x) < 0.9 && q.y > -0.88 && q.y < 0.8; })) { fit = true; break; }
+    }
+    radG = fit ? r : 900;
+  }
 }
 function flyTo(s) {
   if (!state.racks[s.r]) return;
@@ -707,7 +871,7 @@ function flyTo(s) {
   if (s.slot) { const l = slotLocal(s.r, s.t, s.slot); p = worldPos(s.r, l.x, l.y + 10, l.z); radG = 170; }
   else if (s.t) { p = worldPos(s.r, 0, shelfY(s.r, s.t) + 10, 0); radG = 260; }
   else { p = worldPos(s.r, 0, 95, 0); radG = 330; }
-  tgG.set(p.x, p.y, p.z); th = phi + 0.15; ph = 1.38;
+  tgG.set(p.x, Math.max(0, p.y), p.z); th = phi + 0.15; ph = 0.95;
 }
 function matchQ(code) {
   const q = qv(); if (!q) return false; const p = findPart(code);
@@ -717,7 +881,7 @@ function build() {
   if (!glReady) return;
   ensurePos();
   while (world.children.length) world.remove(world.children[0]);
-  pickables = []; binPick = []; rackBoxes = []; rackGroups = {}; const q = qv();
+  pickables = []; binPick = []; rackBoxes = []; rackGroups = {}; fadeL = []; const q = qv();
   const colorFor = codes => {
     if (q && codes.some(matchQ)) return mat(0xffd400, 1, 0x8a6d00);
     return mat(STAT[agg(codes)].c, q ? 0.25 : 1);
@@ -731,11 +895,14 @@ function build() {
     const hbk = new THREE.Mesh(new THREE.PlaneGeometry(W, 2), new THREE.MeshBasicMaterial({ color: 0x6f86b3 })); hbk.rotation.x = -Math.PI / 2; hbk.position.set(0, 0.4, -D / 2 - 2); g.add(hbk);   /* เส้นเทา = ด้านหลังแล็ค */
     const ar = new THREE.Mesh(gArrow, new THREE.MeshBasicMaterial({ color: 0xffc400 })); ar.position.set(0, 0.4, D / 2 + 6); g.add(ar);   /* ลูกศรเหลือง = ด้านหน้าแล็ค (ทางเดิน) */
     const hb = new THREE.Mesh(new THREE.BoxGeometry(W, H, D), new THREE.MeshBasicMaterial({ visible: false })); hb.position.y = H / 2; hb.userData = { r }; g.add(hb); rackBoxes.push(hb);
-    const rl = label('FL' + r, 50, 'rgba(29,78,216,.95)', '#fff'); rl.position.set(0, H + 20, 0); g.add(rl);
+    const rl = label('FL' + r, 50, 'rgba(29,78,216,.95)', '#fff'); rl.position.set(0, H + 20, 0); g.add(rl); fadeL.push({ s: rl, n: 120, f: 460, m: 0.2 });
     for (let t = 1; t <= n; t++) {
       const y = shelfY(r, t), T = (R.shelves && R.shelves[t]) || { bins: {}, open: [] };
       add(new THREE.Mesh(gShelf, mShelf), { r, t, slot: null }).position.set(0, y, 0);
-      const tl = label('FL' + r + ' - ST' + pad2(t), 32, '#ffffff', '#111', true); tl.position.set(-W / 2 + 22, y - 5, D / 2 + 1); tl.userData = { r, t, slot: null }; g.add(tl); pickables.push(tl);
+      /* ป้ายชั้นทั้งหน้าและหลังแล็ค (ซ้ายมือเมื่อมองจากแต่ละด้าน) จางลงเมื่อซูมใกล้ */
+      for (const [px, pz] of [[-W / 2 + 22, D / 2 + 1], [W / 2 - 22, -D / 2 - 1]]) {
+        const tl = label('FL' + r + ' - ST' + pad2(t), 32, '#ffffff', '#111', true); tl.position.set(px, y - 5, pz); tl.userData = { r, t, slot: null }; g.add(tl); pickables.push(tl); fadeL.push({ s: tl, n: 90, f: 320, m: 0.14 });
+      }
       if (T.open && T.open.length) {
         add(new THREE.Mesh(gSlab, colorFor(T.open)), { r, t, slot: null }).position.set(0, y + 7.5, 0);
         if (agg(T.open) === 'out') { const w = warnSprite(); w.position.set(0, y + 30, D / 2); g.add(w); }
@@ -743,7 +910,7 @@ function build() {
       for (const row of GROUPS) for (let i = 1; i <= N; i++) {
         const slot = row + i, codes = T.bins[slot], p = slotLocal(r, t, slot);
         if (!codes) { const gm = new THREE.Mesh(gBin, mat(0x9db4d8, 0.03)); gm.scale.y = k; add(gm, { r, t, slot }).position.set(p.x, p.y, p.z); continue; }   /* ช่องที่ไม่มีกล่อง: เงาจางๆ คลิกเพื่อเพิ่มกล่องได้ */
-        const m = new THREE.Mesh(gBin, codes.length ? colorFor(codes) : mat(0x1f55e0, 1));
+        const m = new THREE.Mesh(gBin, codes.length ? colorFor(codes) : mat(EMPTYC, q ? 0.25 : 1));
         const bk = slot[1] === 'B';   /* แถวหลัง: หันหลังชนกับแถวหน้า เปิดออกด้านหลังแล็ค */
         m.scale.y = k; if (bk) m.rotation.y = Math.PI; add(m, { r, t, slot }).position.set(p.x, p.y, p.z);
         { const dm = m.material, ic = dm.color.clone().multiplyScalar(0.42), im = new THREE.Mesh(gInset, mat(ic.getHex(), dm.opacity, 0)); im.rotation.x = slopeA; im.position.set(0, HB - (HB - HF) * ((-BD * 0.1 + BD / 2) / BD) + 0.35, -BD * 0.1); m.add(im); }   /* ช่องเปิดด้านบนกล่อง (ให้เห็นเป็นกล่องแยกใบ) */
@@ -793,29 +960,37 @@ function select(s, fly) {
 /* ======================================================================
    แผงซ้าย: รหัสที่ยังไม่ลงตำแหน่ง / ผลค้นหา
    ====================================================================== */
-let fStock = 'all';
-function partCard(p, act, extra) {
-  const s = status(p);
+let fStock = 'all', pgN = (() => { try { return +localStorage.getItem('hd_wh3d_pg') || 0; } catch (e) { return 0; } })();   /* pgN: จำนวนรายการที่แสดงในแผงซ้าย (0 = ทั้งหมด) */
+function partCard(p, act, extra, no) {
+  const s = status(p), k = p.sku || p.spn, h = histOf(p);
   return `<div class="it sel" data-act="${act}" ${extra}>${p.img ? `<img src="${esc(p.img)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}
-  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)} · จำนวน ${p.qty}</span></div></div>`;
+  <div class="m">${no ? `<span class="no">${no}.</span> ` : ''}<b>${esc(k)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)} · จำนวน ${p.qty}</span>${h ? `<br><span class="mut" style="color:#ffb86b">↩ เคยอยู่ ${esc(locLabel(h))}</span>` : ''}</div><div class="acts"><button data-act="where" data-k="${esc(k)}" title="กำหนดที่วาง">📍</button></div></div>`;
+}
+function whBanner() {
+  if (!parts.length) return '';
+  if (whQtyOn()) return `<div class="mut" style="margin-bottom:6px">🏭 ${WHN[curWh]} · จำนวนที่แสดง = เฉพาะคลังนี้</div>`;
+  return `<div class="banner" style="font-size:12px">🏭 <b>${WHN[curWh]}</b> · จำนวนที่แสดง = <b>ยอดรวมทั้ง 2 คลัง</b> (ระบบ hedongtech ยังไม่แยกจำนวนตามคลัง) <div class="row" style="margin:4px 0 0"><button data-act="whset">⚙ ตั้งค่าจำนวนแยกคลัง</button></div></div>`;
 }
 function renderLeft() {
-  const q = qv(), placed = placedKeys(); let h = '';
+  const q = qv(), placed = placedKeys(); let h = whBanner();
   if (q) {
     const found = []; for (const l of locs()) if (l.codes.some(matchQ)) found.push(l);
     h += `<h4>ลงตำแหน่งแล้ว (${found.length} ที่ตรง)</h4>` + found.slice(0, 40).map(l => `<div class="it sel" data-act="fly" data-r="${l.r}" data-t="${l.t}" data-slot="${l.slot || ''}"><div class="m"><b>${esc(locLabel(l))}</b><br><span class="mut">${esc(l.codes.filter(matchQ).join(', '))}</span></div></div>`).join('') + (found.length ? '' : '<div class="mut">ไม่มี</div>') + '<hr>';
   }
-  let un = parts.filter(p => !placed.has((p.sku || p.spn).toLowerCase()));
-  const total = un.length;
-  if (fStock === 'in') un = un.filter(p => p.qty > 0); else if (fStock === 'out') un = un.filter(p => p.qty <= 0);
-  if (q) un = un.filter(p => p._h.includes(q));
-  h += `<h4>ยังไม่ลงตำแหน่ง (${total})</h4>
-   <select id="fs"><option value="all"${fStock === 'all' ? ' selected' : ''}>แสดงทุกรหัส</option><option value="in"${fStock === 'in' ? ' selected' : ''}>เฉพาะที่มีของ</option><option value="out"${fStock === 'out' ? ' selected' : ''}>เฉพาะที่หมด</option></select>
-   <div class="mut" style="margin:4px 0 8px">คลิกกล่องในผังก่อน แล้วคลิกรหัสที่นี่เพื่อวางลงกล่องนั้น</div>`;
-  h += un.slice(0, 120).map(p => partCard(p, 'assign', `data-k="${esc(p.sku || p.spn)}"`)).join('');
-  if (un.length > 120) h += `<div class="mut">… อีก ${un.length - 120} รายการ พิมพ์ค้นหาเพื่อกรอง</div>`;
+  const un = parts.filter(p => !placed.has((p.sku || p.spn).toLowerCase())), total = un.length, needN = un.filter(p => p.qty > 0).length;
+  let list = un;
+  if (fStock === 'in') list = un.filter(p => p.qty > 0); else if (fStock === 'out') list = un.filter(p => p.qty <= 0); else if (fStock === 'ej') list = un.filter(p => histOf(p));
+  if (q) list = list.filter(p => p._h.includes(q));
+  const shown = pgN ? list.slice(0, pgN) : list, so = v => `<option value="${v}"${pgN === v ? ' selected' : ''}>${v ? v + ' รายการ' : 'ทั้งหมด'}</option>`;
+  h += `<h4>ยังไม่ลงตำแหน่ง (${total})</h4>`;
+  if (needN) h += `<div class="banner">⚠ มีของแต่ <b>ยังไม่มีที่วาง ${needN} รายการ</b> — ของต้องอยู่ในชั้น กด 📍 ที่รายการเพื่อกำหนดที่ หรือ<div class="row" style="margin:4px 0 0"><button class="pri" data-act="autoplace">จัดลงช่องว่างอัตโนมัติ (${needN})</button></div></div>`;
+  h += `<select id="fs"><option value="all"${fStock === 'all' ? ' selected' : ''}>แสดงทุกรหัส</option><option value="in"${fStock === 'in' ? ' selected' : ''}>เฉพาะที่มีของ (ต้องจัดลงชั้น)</option><option value="out"${fStock === 'out' ? ' selected' : ''}>เฉพาะที่หมด</option><option value="ej"${fStock === 'ej' ? ' selected' : ''}>เฉพาะที่เคยอยู่ชั้น (ถูกดีดออก)</option></select>
+   <div class="row" style="margin:6px 0 2px">แสดงครั้งละ <select id="pg" style="width:auto">${[50, 100, 200, 500, 1000, 0].map(so).join('')}</select><span class="mut">ใน ${list.length} รายการ</span></div>
+   <div class="mut" style="margin:4px 0 8px">แสดง ${shown.length} จาก ${list.length} รายการ · คลิกกล่องในผังก่อน แล้วคลิกรหัสที่นี่เพื่อวางลงกล่องนั้น</div>`;
+  h += shown.map((p, i) => partCard(p, 'assign', `data-k="${esc(p.sku || p.spn)}"`, i + 1)).join('');
+  if (list.length > shown.length) h += `<div class="mut">… อีก ${list.length - shown.length} รายการ เลือก "แสดงครั้งละ" เป็นทั้งหมด หรือพิมพ์ค้นหาเพื่อกรอง</div>`;
   if (!parts.length) h += '<div class="mut">ยังไม่มีข้อมูลสินค้า กด ⋯ เพิ่มเติม → รีเฟรชข้อมูล (ต้องล็อกอิน hedongtech.com)</div>';
-  $('#left').innerHTML = h;
+  const keepTop = $('#left').scrollTop; $('#left').innerHTML = h; $('#left').scrollTop = keepTop;
 }
 
 /* ======================================================================
@@ -827,7 +1002,7 @@ function itemCard(code) {
   if (!p) return `<div class="it"><div class="ph"></div><div class="m"><b>${esc(code)}</b> <span class="chip" style="background:#777">ไม่พบข้อมูล</span></div>${acts}</div>`;
   const s = status(p), mm = (p.min != null || p.max != null) ? `<br><span class="mut">Min ${p.min == null ? '-' : p.min} / Max ${p.max == null ? '-' : p.max}</span>` : '';
   return `<div class="it">${p.img ? `<img src="${esc(p.img)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}
-  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)}</span><br>จำนวน <b>${p.qty}</b> ชิ้น${mm}</div>${acts}</div>`;
+  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)}</span><br>จำนวน <b>${p.qty}</b> ชิ้น${whQtyOn() ? '' : ' <span class="mut">(รวมทุกคลัง)</span>'}${mm}</div>${acts}</div>`;
 }
 function moveBanner() {
   return `<div class="banner">กำลังย้าย <b>${esc(moveSrc.code)}</b><br>คลิกกล่องปลายทางในผัง (หรือกดปุ่ม ST ในแผงแล็คเพื่อวางบนพื้นชั้น) <div class="row"><button data-act="cancelmove">ยกเลิกการย้าย</button></div></div>`;
@@ -861,7 +1036,7 @@ function tierGrid(r, t) {   /* ผังชั้นแบบกดเลือ�
     for (let n = 1; n <= N; n++) {
       const k = g + n, c = T.bins[k], on = sel && sel.slot === k;
       if (!c) { h += `<button class="tc no${on ? ' on' : ''}" data-act="pickslot" data-slot="${k}" title="ไม่มีกล่อง (กดเพื่อเลือก/เพิ่ม)">+</button>`; continue; }
-      const col = c.length ? hex(STAT[agg(c)].c) : '#1f55e0';
+      const col = c.length ? hex(STAT[agg(c)].c) : hex(EMPTYC);
       h += `<button class="tc${on ? ' on' : ''}" style="background:${col}" data-act="pickslot" data-slot="${k}" title="${esc(c.join(', '))}">${c.length || ''}</button>`;
     }
   }
@@ -909,12 +1084,13 @@ function alertsList() {
   return out.sort((a, b) => RANK[b.s] - RANK[a.s]);
 }
 function updateAlertBtn() {
-  const n = parts.length ? alertsList().length : 0, b = $('#bAlert'); b.innerHTML = '⚠<span class="tx"> แจ้งเตือน</span>' + (n ? ' ' + n : ''); b.classList.toggle('warn', n > 0);
+  const n = parts.length ? alertsList().length + ejectedList().filter(x => x.still).length : 0, b = $('#bAlert'); b.innerHTML = '⚠<span class="tx"> แจ้งเตือน</span>' + (n ? ' ' + n : ''); b.classList.toggle('warn', n > 0);
 }
 function updateLockBtn() { const on = state.lockShelf !== false, b = $('#bLock'); b.classList.toggle('on', on); b.innerHTML = on ? '🔒<span class="tx"> ชั้นถูกล็อก</span>' : '🔓<span class="tx"> ปลดล็อกชั้น</span>'; }
 function renderAll() {
-  renderBar(); renderLeft(); renderDetail(); updateAlertBtn();
-  if (parts.length) setStatus('ข้อมูล ' + parts.length + ' รหัส · ลงตำแหน่งแล้ว ' + placedKeys().size);
+  renderWh(); renderBar(); renderLeft(); renderDetail(); updateAlertBtn();
+  const me = $('#mEject'); if (me) me.textContent = 'ดีดของหมดออกจากชั้นอัตโนมัติ: ' + (state.autoEject === false ? 'ปิด' : 'เปิด');
+  if (parts.length) setStatus(WHN[curWh] + ' · ' + parts.length + ' รหัส · วางแล้ว ' + placedKeys().size);
 }
 
 /* ======================================================================
@@ -928,6 +1104,14 @@ function showHelp() {
    <li><b>ใส่รหัส</b> พิมพ์ SKU/SAP ในช่องขวามือ (มีรายการแนะนำพร้อมรูป) หรือคลิกรหัสจากแผงซ้าย กล่องหนึ่งใส่ได้หลายรหัส</li>
    <li>ระบบดึง <b>รูป ชื่อ จำนวน</b> จาก hedongtech.com ให้เอง ไม่ต้องกรอกจำนวน</li>
   </ol>
+  <b>🏭 สองคลัง (กทม. / ทุ่งสง)</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ปุ่มสลับคลังอยู่แถบบนซ้าย ผังแล็คของแต่ละคลังแยกกัน รายการ "ยังไม่ลงตำแหน่ง" นับแยกต่อคลัง · ตอนนี้ hedongtech.com ยังไม่แยกจำนวนตามคลัง จำนวนที่เห็นจึงเป็นยอดรวมทั้ง 2 คลัง (มีป้ายเตือนที่แผงซ้าย) · เมื่อระบบมีฟิลด์แยกคลัง ตั้งที่ ⋯ → ⚙ ตั้งค่าจำนวนแยกคลัง</div>
+  <b>↩ ของหมด / ที่วางของ</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ของที่จำนวนเป็น 0 จะถูก <b>ดีดออกจากชั้นอัตโนมัติ</b> (ปิดได้ที่ ⋯) แต่ระบบจำไว้ว่าเคยอยู่ตรงไหน (แสดงใต้รหัสว่า "เคยอยู่ ...") ดูรายการทั้งหมดที่ปุ่ม ⚠ · ของที่มีของแต่ยังไม่มีที่วางจะขึ้นแถบเตือนที่แผงซ้าย กด 📍 เพื่อกำหนดที่ (ลงที่เดิม / กล่องว่างถัดไป / เลือกเอง) หรือกด จัดลงช่องว่างอัตโนมัติ</div>
+  <b>📊 ส่งออก Excel</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">⋯ → ส่งออก Excel (.xlsx): SKU · NAME · SAP CODE · QTY · ชั้นที่วาง · กล่อง · คลัง · สถานะ · เคยอยู่ที่ เลือกคลังเดียวหรือทั้ง 2 คลัง (แยกชีต)</div>
+  <b>🖱 มุมมอง</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ล้อเมาส์/ถ่างสองนิ้ว = ซูมเข้า-ออกตรงจุดที่ชี้ (ไม่ทะลุพื้น) · ซ้ายลาก = หมุน · ขวาลาก/ลากสองนิ้ว = เลื่อน · มุมเริ่มต้น 45° มองลง · ป้ายชั้นอยู่ทั้งหน้าและหลังแล็ค และจางลงเมื่อซูมใกล้</div>
   <b>โครงสร้างชั้น</b>
   <div class="mut" style="font-size:13px;margin:4px 0 8px">1 ชั้น (ST) = 7 ตำแหน่ง × 4 = 28 ใบ · ระดับล่าง 7 ใบ(หน้า) + 7 ใบ(หลัง) และระดับบนซ้อนอยู่เหนือ 7 + 7 (7 ซ้อน 7) · ชื่อ LF=ล่าง-หน้า LB=ล่าง-หลัง UF=บน-หน้า UB=บน-หลัง ตามด้วยเลขตำแหน่ง 1–7 (1 = ซ้ายสุดเมื่อยืนหน้าแล็ค) เช่น LF3 · กล่องที่ถูกบังด้านหลังให้กดเลือกจากแผนผังชั้นในแผงขวา · ชั้นที่ไม่มีกล่องวางของบนพื้นชั้นได้หลายรหัส</div>
   <b>ลบ/เพิ่มกล่อง</b>
@@ -939,7 +1123,7 @@ function showHelp() {
   <b>✥ จัดวางแล็คในห้อง</b>
   <div class="mut" style="font-size:13px;margin:4px 0 8px">ลากแล็คบนพื้น (ล็อกตามบล็อก 10/25/50/120 ซม.) · กด R หรือปุ่ม ↻ หมุนทีละ 90° · ลูกศรคีย์บอร์ดขยับทีละบล็อก · หรือพิมพ์ X/Y · ชนกันจะย้ายไม่ได้ · ลูกศรเหลืองที่พื้น = ด้านหน้าแล็ค</div>
   <b>สีและแจ้งเตือน</b>
-  <div class="mut" style="font-size:13px;margin:4px 0 8px">แดง + ⚠ = หมด · ส้ม = ต่ำกว่า Min · ม่วง = เกิน Max · เขียว = ปกติ · ฟ้า = มีของ (ไม่มี Min/Max) · เทา = รหัสไม่พบในระบบ · กล่องหลายรหัสแสดงสีของรหัสที่แย่ที่สุด · ปุ่ม ⚠ แจ้งเตือน = รายการที่หมด/ต่ำกว่า Min ทั้งหมดในผัง</div>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">แดง + ⚠ = หมด · ส้ม = ต่ำกว่า Min · ม่วง = เกิน Max · เขียว = ปกติ · ฟ้า = มีของ (ไม่มี Min/Max) · เทา = รหัสไม่พบในระบบ · ขาวอมฟ้า = กล่องว่าง (ไม่มีรหัส) · กล่องหลายรหัสแสดงสีของรหัสที่แย่ที่สุด · ปุ่ม ⚠ แจ้งเตือน = รายการที่หมด/ต่ำกว่า Min ทั้งหมดในผัง</div>
   <b>ใส่ข้อมูลทีละมากๆ / สำรอง</b>
   <div class="mut" style="font-size:13px;margin:4px 0 8px">📥 นำเข้าตาราง (วางจาก Excel หรือเลือกไฟล์ CSV) · ⋯ เพิ่มเติม → ส่งออก CSV / บันทึกสำรองผัง (JSON) / นำเข้าไฟล์สำรอง · ผังเก็บในเบราว์เซอร์เครื่องนี้ ควรบันทึกสำรองเป็นระยะ</div>
   <div class="row"><button class="pri" data-act="closemodal">เข้าใจแล้ว</button></div>`);
@@ -991,7 +1175,14 @@ function showImportReport(rep) {
 }
 function showAlerts() {
   const a = alertsList();
-  modal(`<h3>แจ้งเตือน: หมด / ต่ำกว่า Min (${a.length})</h3>` + (a.length ? a.slice(0, 200).map(x => `<div class="it sel" data-act="alertfly" data-r="${x.l.r}" data-t="${x.l.t}" data-slot="${x.l.slot || ''}">${x.p.img ? `<img src="${esc(x.p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(x.p.sku || x.p.spn)}</b> <span class="chip" style="background:${hex(STAT[x.s].c)}">${STAT[x.s].t}</span><br>${esc(x.p.name)}<br><span class="mut">${esc(locLabel(x.l))} · จำนวน ${x.p.qty}${x.p.min != null ? ' / Min ' + x.p.min : ''}</span></div></div>`).join('') : '<div class="mut">ไม่มีรายการที่หมดหรือต่ำกว่า Min ในผัง 👍</div>') + '<div class="row"><button class="pri" data-act="closemodal">ปิด</button></div>');
+  modal(`<h3>แจ้งเตือน: หมด / ต่ำกว่า Min (${a.length})</h3>` + (a.length ? a.slice(0, 200).map(x => `<div class="it sel" data-act="alertfly" data-r="${x.l.r}" data-t="${x.l.t}" data-slot="${x.l.slot || ''}">${x.p.img ? `<img src="${esc(x.p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(x.p.sku || x.p.spn)}</b> <span class="chip" style="background:${hex(STAT[x.s].c)}">${STAT[x.s].t}</span><br>${esc(x.p.name)}<br><span class="mut">${esc(locLabel(x.l))} · จำนวน ${x.p.qty}${x.p.min != null ? ' / Min ' + x.p.min : ''}</span></div></div>`).join('') : '<div class="mut">ไม่มีรายการที่หมดหรือต่ำกว่า Min บนชั้น 👍</div>') + ejSection() + '<div class="row"><button class="pri" data-act="closemodal">ปิด</button></div>');
+}
+function ejSection() {
+  const ej = ejectedList(); if (!ej.length) return '';
+  return `<h4 style="margin-top:14px">ของหมด ถูกดีดออกจากชั้นแล้ว (${ej.length}) <span class="mut">· แสดงที่เคยอยู่</span></h4>` + ej.slice(0, 300).map(x => {
+    const h = x.h, p = x.p, can = state.racks[h.r], k = p ? (p.sku || p.spn) : h.code;
+    return `<div class="it${can ? ' sel' : ''}" ${can ? `data-act="alertfly" data-r="${h.r}" data-t="${h.t}" data-slot="${h.slot || ''}"` : ''}>${p && p.img ? `<img src="${esc(p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(k)}</b> <span class="chip" style="background:${x.still ? hex(STAT.out.c) : hex(STAT.ok.c)}">${x.still ? 'หมด' : 'มีของแล้ว'}</span><br>${esc(p ? p.name : '')}<br><span class="mut">↩ เคยอยู่ ${esc(locLabel(h))} · ${new Date(h.at).toLocaleDateString('th-TH')}${p ? ' · จำนวน ' + p.qty : ''}</span></div></div>`;
+  }).join('');
 }
 function diagText() {
   const f = parts[0], lines = [];
@@ -1002,10 +1193,78 @@ function diagText() {
   return lines.join('\n');
 }
 function showDiag() { modal(`<h3>ตรวจข้อมูลที่ดึงมา</h3><div class="mut">ถ้าจำนวน รูป หรือ Min/Max ไม่ตรง ให้กดคัดลอกแล้วส่งให้ผู้พัฒนาปรับ</div><div class="row"><button class="pri" data-act="copydiag">คัดลอก</button><button data-act="closemodal">ปิด</button></div><pre>${esc(diagText())}</pre>`); }
-function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; root.appendChild(a); a.click(); a.remove(); }
+function xlsxRows(wk, inclUn) {   /* ตารางส่งออกของคลัง wk: SKU · NAME · SAP CODE · QTY · ชั้นที่วาง ... */
+  const S = store.whs[wk], rows = [['SKU', 'NAME', 'SAP CODE', 'QTY', 'ชั้นที่วาง', 'กล่อง', 'คลัง', 'สถานะ', 'เคยอยู่ที่', 'ที่มาของ QTY']];
+  const per = !!(store.qf && store.qf[wk]) && parts.some(p => p.qtyW && p.qtyW[wk] != null), src = per ? 'เฉพาะ' + WHN[wk] : 'รวมทุกคลัง';
+  const ord = { LF: 0, LB: 1, UF: 2, UB: 3 }, placed = new Set(), body = [];
+  for (const l of locs(S)) for (const c of l.codes) {
+    const p = findPart(c); placed.add(keyOf(c)); const q = p ? qtyIn(p, wk) : '';
+    body.push([+l.r, l.t, l.slot ? ord[l.slot.slice(0, 2)] * 10 + (+l.slot.slice(2)) : -1, [p ? p.sku || p.spn : c, p ? p.name : '', p ? p.spn : '', q, 'FL' + l.r + '-ST' + pad2(l.t), l.slot ? slotName(l.slot) + ' (' + l.slot + ')' : 'พื้นชั้น (ไม่มีกล่อง)', WHN[wk], p ? STAT[status(p, q)].t : 'ไม่พบข้อมูล', '', src]]);
+  }
+  body.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).forEach(x => rows.push(x[3]));
+  if (inclUn) for (const p of parts) {
+    const k = (p.sku || p.spn).toLowerCase(); if (placed.has(k)) continue; const q = qtyIn(p, wk), h = S.hist && S.hist[k];
+    rows.push([p.sku || p.spn, p.name, p.spn, q, '', '', WHN[wk], q > 0 ? 'มีของ แต่ยังไม่ได้วางในชั้น' : (h ? 'หมด · ถูกดีดออกจากชั้น' : 'ไม่มีของ · ยังไม่ได้วาง'), h ? locLabel(h) : '', src]);
+  }
+  return rows;
+}
+function showXlsx() {
+  modal(`<h3>📊 ส่งออก Excel (.xlsx)</h3>
+  <label class="f">คลัง</label><select id="xlW"><option value="cur">${WHN[curWh]} (ที่กำลังดู)</option><option value="all">ทั้ง 2 คลัง (แยกชีต)</option></select>
+  <label class="f" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xlU" checked style="width:auto"> รวมรายการที่ยังไม่ได้ลงชั้น / หมดแล้วถูกดีดออก (ช่องชั้นเว้นว่าง)</label>
+  <div class="mut" style="font-size:13px">คอลัมน์: SKU · NAME · SAP CODE · QTY · ชั้นที่วาง · กล่อง · คลัง · สถานะ · เคยอยู่ที่ · ที่มาของ QTY${whQtyOn() ? '' : '<br>⚠ ตอนนี้ QTY = ยอดรวมทั้ง 2 คลัง (ระบบยังไม่แยกคลัง) ไฟล์จะระบุไว้ในคอลัมน์ท้าย'}</div>
+  <div class="row" style="margin-top:12px"><button class="pri big" data-act="doxlsx">ดาวน์โหลด .xlsx</button><button class="big" data-act="closemodal">ปิด</button></div>`);
+}
+function doXlsx() {
+  if (!parts.length) { toast('ยังไม่มีข้อมูลสินค้า กดรีเฟรชข้อมูลก่อน'); return; }
+  const wks = $('#xlW').value === 'all' ? WHS.map(w => w[0]) : [curWh], inc = $('#xlU').checked;
+  const sheets = wks.map(wk => ({ name: WHN[wk], rows: xlsxRows(wk, inc), widths: [18, 46, 18, 9, 13, 26, 13, 28, 34, 16] }));
+  download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.xlsx', makeXlsx(sheets), 'application/octet-stream');
+  closeModal(); toast('ส่งออก Excel แล้ว (' + sheets.map(s => s.rows.length - 1 + ' แถว').join(' + ') + ')');
+}
+function showWhSet() {
+  const ks = rawFirst ? flat(rawFirst) : {}, nk = Object.keys(ks).filter(k => isNum(ks[k])), qf = store.qf || {};
+  modal(`<h3>⚙ ตั้งค่าจำนวนแยกคลัง</h3>
+  <div class="mut" style="font-size:13px;line-height:1.6">ตอนนี้ hedongtech.com ยังไม่แยกจำนวนตามคลัง ตัวเลขในผังจึงเป็น <b>ยอดรวมทั้ง 2 คลัง</b><br>เมื่อระบบมีฟิลด์จำนวนแยกคลัง ให้ใส่ชื่อฟิลด์ของแต่ละคลังที่นี่ (ดูชื่อฟิลด์ได้ที่ ⋯ → ตรวจข้อมูลที่ดึงมา) · ใส่หลายฟิลด์คั่นด้วย <code>,</code> จะนำมารวมกัน · เว้นว่าง = ใช้ยอดรวม</div>
+  <label class="f">ฟิลด์จำนวนของ ${WHN.bkk}</label><input id="qfBkk" type="text" list="nkl" value="${esc(qf.bkk || '')}" placeholder="เช่น stock_bkk" ${IS_WEB ? 'disabled' : ''}>
+  <label class="f">ฟิลด์จำนวนของ ${WHN.tsg}</label><input id="qfTsg" type="text" list="nkl" value="${esc(qf.tsg || '')}" placeholder="เช่น stock_tsg" ${IS_WEB ? 'disabled' : ''}>
+  <datalist id="nkl">${nk.map(k => `<option value="${esc(k)}">${esc(k)} = ${esc(ks[k])}</option>`).join('')}</datalist>
+  ${IS_WEB ? '<div class="mut" style="margin-top:8px">ตั้งค่านี้ทำได้เฉพาะบนคอมที่เปิด hedongtech.com (สคริปต์ Tampermonkey) ค่าจะซิงก์มาที่นี่ผ่านคลาวด์</div>' : ''}
+  <div class="row" style="margin-top:12px">${IS_WEB ? '' : '<button class="pri big" data-act="savewhset">บันทึกและโหลดข้อมูลใหม่</button>'}<button class="big" data-act="closemodal">ปิด</button></div>`);
+}
+async function saveWhSet() {
+  store.qf = { bkk: $('#qfBkk').value.trim(), tsg: $('#qfTsg').value.trim() }; save(); closeModal();
+  try { await loadParts(); if (cloudOn()) cloudPushParts().catch(() => {}); } catch (e) { toast('โหลดข้อมูลไม่สำเร็จ: ' + e.message); }
+  afterParts(); renderAll(); build(); toast(whQtyOn() ? 'ใช้จำนวนแยกคลังแล้ว' : 'ยังหาฟิลด์ที่ตั้งไว้ไม่พบ (ยังใช้ยอดรวม) ตรวจชื่อฟิลด์อีกครั้ง');
+}
+function showWhere(k) {
+  const p = findPart(k); if (!p) return;
+  if (!rackIdx().length) { toast(WHN[curWh] + 'ยังไม่มีแล็ค สร้างแล็คก่อน'); return; }
+  const code = p.sku || p.spn, h = histOf(p), nb = emptyBins().next().value, d0 = nb || { r: rackIdx()[0], t: 1, slot: 'LF1' };
+  const so = ['LF', 'LB', 'UF', 'UB'].map(g => [...Array(N)].map((_, i) => `<option value="${g + (i + 1)}"${d0.slot === g + (i + 1) ? ' selected' : ''}>${GNAME[g]} ตำแหน่ง ${i + 1} (${g + (i + 1)})</option>`).join('')).join('');
+  modal(`<h3>📍 กำหนดที่วาง · ${WHN[curWh]}</h3>
+  <div class="it">${p.img ? `<img src="${esc(p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(code)}</b><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)} · จำนวน ${p.qty}</span></div></div>
+  ${h && state.racks[h.r] ? `<div class="row"><button class="pri" data-act="dowhere" data-mode="hist" data-k="${esc(code)}">↩ ลงที่เดิม: ${esc(locLabel(h))}</button></div>` : ''}
+  ${nb ? `<div class="row"><button data-act="dowhere" data-mode="next" data-k="${esc(code)}">▶ ลงกล่องว่างถัดไป: ${esc(locLabel(nb))}</button></div>` : '<div class="mut">ไม่มีกล่องว่างเหลือ เลือกตำแหน่งเองด้านล่าง (ลงกล่องที่มีรหัสอื่นอยู่แล้ว หรือพื้นชั้นก็ได้)</div>'}
+  <hr><label class="f">หรือเลือกตำแหน่งเอง</label>
+  <div class="row"><select id="wwR" style="width:auto">${rackIdx().map(r => `<option value="${r}"${r === d0.r ? ' selected' : ''}>FL${r}</option>`).join('')}</select><select id="wwT" style="width:auto">${tierOpts(d0.r, d0.t)}</select></div>
+  <div class="row"><select id="wwS"><option value="">พื้นชั้น (ไม่มีกล่อง)</option>${so}</select></div>
+  <div class="row" style="margin-top:10px"><button class="pri big" data-act="dowhere" data-mode="manual" data-k="${esc(code)}">ลงตำแหน่งนี้</button><button class="big" data-act="closemodal">ยกเลิก</button></div>`);
+}
+const tierOpts = (r, s) => { let o = ''; for (let t = 1; t <= state.racks[r].tiers; t++) o += `<option value="${t}"${t === s ? ' selected' : ''}>ST${pad2(t)}</option>`; return o; };
+function afterParts() { const n = autoEject(); if (n) toast('ของหมด ' + n + ' รายการ ถูกดีดออกจากชั้นแล้ว (จำตำแหน่งเดิมไว้ ดูที่ปุ่ม ⚠)'); return n; }
+function switchWh(k) {
+  if (k === curWh || !store.whs[k]) return;
+  if (layoutMode) setLayout(false); moveSrc = null; sel = null; useWh(k); ensurePos();
+  if (parts.length) afterParts();
+  if (glReady) { makeGrid(); build(); fitAll(); tg.copy(tgG); rad = radG; }
+  updateLockBtn(); renderAll(); toast('สลับเป็น ' + WHN[k]);
+}
+function renderWh() { $('#whSw').innerHTML = WHS.map(([k, n]) => `<button data-act="wh" data-wh="${k}" class="${k === curWh ? 'on' : ''}" title="${WHN[k]}">${n}</button>`).join(''); }
+function download(name, data, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type })); a.download = name; root.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }
 function exportCsv() {
-  const rows = [['แล็ค', 'ชั้น', 'กล่อง', 'รหัส', 'ชื่อ', 'SAP', 'จำนวน']];
-  for (const l of locs()) for (const c of l.codes) { const p = findPart(c); rows.push([l.r, l.t, l.slot || '-', c, p ? p.name : '', p ? p.spn : '', p ? p.qty : '']); }
+  const rows = [['คลัง', 'แล็ค', 'ชั้น', 'กล่อง', 'รหัส', 'ชื่อ', 'SAP', 'จำนวน']];
+  for (const l of locs()) for (const c of l.codes) { const p = findPart(c); rows.push([WHN[curWh], l.r, l.t, l.slot || '-', c, p ? p.name : '', p ? p.spn : '', p ? p.qty : '']); }
   download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.csv', '\ufeff' + rows.map(r => r.map(x => '"' + String(x).replace(/"/g, '""') + '"').join(',')).join('\r\n'), 'text/csv');
 }
 
@@ -1022,13 +1281,15 @@ root.addEventListener('error', e => { if (e.target && e.target.tagName === 'IMG'
 root.addEventListener('change', e => {
   const id = e.target.id;
   if (id === 'fs') { fStock = e.target.value; renderLeft(); }
+  else if (id === 'pg') { pgN = +e.target.value; try { localStorage.setItem('hd_wh3d_pg', pgN); } catch (x) {} renderLeft(); }
+  else if (id === 'wwR') { const t = $('#wwT'); if (t && state.racks[e.target.value]) t.innerHTML = tierOpts(e.target.value, 1); }
   else if ((id === 'rX' || id === 'rY') && sel && state.racks[sel.r]) { const R = state.racks[sel.r]; moveRack(sel.r, id === 'rX' ? +e.target.value : R.x, id === 'rY' ? +e.target.value : R.y, R.rot || 0); }
   else if (id === 'snapSel') { state.snap = +e.target.value; save(); if (glReady) makeGrid(); renderDetail(); toast('บล็อก ' + state.snap + ' ซม.'); }
   else if (id === 'perRow') { state.perRow = Math.min(20, Math.max(1, parseInt(e.target.value, 10) || 3)); save(); }
   else if (id === 'tblFile') { const f = e.target.files[0]; if (!f) return; const fr = new FileReader(); fr.onload = () => { $('#tbl').value = fr.result; toast('โหลดไฟล์แล้ว กด นำเข้า'); }; fr.readAsText(f, 'UTF-8'); }
   else if (id === 'fImp') {
     const f = e.target.files[0]; if (!f) return; const fr = new FileReader();
-    fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j.racks) throw 0; if (!confirm('แทนที่ผังปัจจบันด้วยไฟล์สำรองนี้?')) return; state = migrate(j); sel = null; ensurePos(); save(); build(); fitAll(); renderAll(); updateLockBtn(); toast('นำเข้าไฟล์สำรองแล้ว'); } catch (x) { toast('ไฟล์สำรองไม่ถูกต้อง'); } e.target.value = ''; };
+    fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j.racks && !j.whs) throw 0; if (!confirm(j.whs ? 'แทนที่ผังทั้ง 2 คลังด้วยไฟล์สำรองนี้?' : 'ไฟล์สำรองนี้เป็นผังคลังเดียว แทนที่ผังของ ' + WHN[curWh] + ' ด้วยไฟล์นี้?')) return; if (j.whs) setStore(j); else { store.whs[curWh] = migrate(j); state = store.whs[curWh]; } sel = null; ensurePos(); save(); if (glReady) makeGrid(); build(); fitAll(); renderAll(); updateLockBtn(); toast('นำเข้าไฟล์สำรองแล้ว'); } catch (x) { toast('ไฟล์สำรองไม่ถูกต้อง'); } e.target.value = ''; };
     fr.readAsText(f);
   }
 });
@@ -1067,8 +1328,29 @@ root.addEventListener('click', e => {
     case 'example': $('#tbl').value = '06\t3\tLF1\tTL-20-160\n06\t3\tUB7\tTL-20-161 TL-20-162\n06\t4\t-\tTL-01-014'; return;
     case 'doimport': { const t = $('#tbl').value; if (!t.trim()) { toast('ยังไม่มีข้อมูล วางจาก Excel หรือเลือกไฟล์'); return; } showImportReport(importTable(t)); return; }
     case 'load': $('#menu').classList.remove('on'); refresh(); return;
+    case 'wh': switchWh(d.wh); return;
+    case 'where': showWhere(d.k); return;
+    case 'dowhere': {
+      let loc = null;
+      if (d.mode === 'hist') { const p = findPart(d.k), h = p && histOf(p); loc = h && { r: h.r, t: h.t, slot: h.slot }; }
+      else if (d.mode === 'next') loc = emptyBins().next().value;
+      else loc = { r: $('#wwR').value, t: +$('#wwT').value, slot: $('#wwS').value || null };
+      if (!loc || !state.racks[loc.r]) { toast('ไม่พบตำแหน่งปลายทาง'); return; }
+      closeModal(); placeAt(d.k, loc); commit(); select(loc, true); toast('วาง ' + d.k + ' ที่ ' + locLabel(loc) + ' แล้ว'); return;
+    }
+    case 'autoplace': {
+      const { plan, left } = planAuto();
+      if (!plan.length) { toast(left.length ? 'ไม่มีกล่องว่างเหลือ (' + left.length + ' รายการยังไม่มีที่) เพิ่มกล่อง/แล็คก่อน' : 'ไม่มีรายการที่ต้องจัดลง'); return; }
+      if (!confirm('จัดลง ' + plan.length + ' รายการที่มีของ (ลงที่เดิมก่อน ไม่มีที่เดิมก็ลงกล่องว่างถัดไป)' + (left.length ? '\nเหลืออีก ' + left.length + ' รายการที่ไม่มีกล่องว่างเหลือ' : '') + '\nต้องการต่อไหม?')) return;
+      plan.forEach(x => placeAt(x.code, x.loc)); commit(); toast('จัดลงชั้น ' + plan.length + ' รายการแล้ว' + (left.length ? ' · เหลือ ' + left.length + ' ไม่มีที่' : '')); return;
+    }
+    case 'expxlsx': $('#menu').classList.remove('on'); showXlsx(); return;
+    case 'doxlsx': doXlsx(); return;
+    case 'whset': $('#menu').classList.remove('on'); showWhSet(); return;
+    case 'savewhset': saveWhSet(); return;
+    case 'toggleeject': { $('#menu').classList.remove('on'); state.autoEject = state.autoEject === false; save(); if (state.autoEject !== false && parts.length) afterParts(); build(); renderAll(); toast(state.autoEject === false ? 'ปิดการดีดของหมดออกจากชั้น (ของหมดจะแสดงสีแดง + ⚠ ในกล่องเดิม)' : 'เปิดการดีดของหมดออกจากชั้นแล้ว'); return; }
     case 'expcsv': $('#menu').classList.remove('on'); exportCsv(); return;
-    case 'expjson': $('#menu').classList.remove('on'); download('warehouse-layout-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(state, null, 1), 'application/json'); return;
+    case 'expjson': $('#menu').classList.remove('on'); download('warehouse-layout-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(store, null, 1), 'application/json'); return;
     case 'impjson': $('#menu').classList.remove('on'); $('#fImp').click(); return;
     case 'diag': $('#menu').classList.remove('on'); showDiag(); return;
     case 'copydiag': navigator.clipboard.writeText(diagText()).then(() => toast('คัดลอกแล้ว')); return;
@@ -1127,10 +1409,12 @@ async function refresh() {
   if (IS_WEB) {
     if (!cloudOn()) { showCloud(); return; }
     try { if (cloud.dirty) await cloudPushState(false); await cloudPullState(); await cloudPullParts(); } catch (e) { setStatus('☁ ' + e.message); toast('โหลดจากคลาวด์ไม่สำเร็จ: ' + e.message); }
+    if (parts.length) afterParts();
     renderAll(); build(); return;
   }
   try { await loadParts(); if (cloudOn()) cloudPushParts().then(() => toast('อัปโหลดข้อมูลสินค้าขึ้นคลาวด์แล้ว')).catch(e => toast('อัปโหลดคลาวด์ไม่สำเร็จ: ' + e.message)); } catch (e) { setStatus('โหลดไม่สำเร็จ: ' + e.message); toast('โหลดข้อมูลไม่สำเร็จ: ' + e.message); }
-  if (parts.length && !parts.some(p => p.qty > 0)) toast('ไม่พบจำนวนสต็อก > 0 เลย — กด ⋯ เพิ่มเติม → ตรวจข้อมูล แล้วส่งให้ผู้พัฒนา');
+  if (parts.length && !parts.some(p => p.qty > 0)) toast('ไม่พบจำนวนสต็อก > 0 เลย (จึงไม่ดีดของออกจากชั้น) — กด ⋯ เพิ่มเติม → ตรวจข้อมูล แล้วส่งให้ผู้พัฒนา');
+  else if (parts.length) afterParts();
   renderAll(); build();
 }
 function openOv() {
@@ -1140,7 +1424,7 @@ function openOv() {
 function closeOv() { if (IS_WEB) return; if (layoutMode) setLayout(false); moveSrc = null; $('#ov').classList.remove('on'); cancelAnimationFrame(raf); raf = 0; }
 $('#fab').onclick = openOv;
 if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('เปิดแผนที่คลัง 3D', openOv);
-window.__hdWh3d = { openOv };
+window.__hdWh3d = { openOv, dbg: () => glReady ? { tg: tgG.toArray(), rad: radG, th, ph, cam: cam.position.toArray(), wh: curWh } : null };
 
 
 /* ======================================================================
@@ -1158,7 +1442,7 @@ function showCloud() {
   ${on ? `<hr><div class="row"><button data-cact="cpull">⬇ ดึงผัง+สินค้าจากคลาวด์</button><button data-cact="cpush">⬆ ทับผังบนคลาวด์ด้วยผังเครื่องนี้</button>${IS_WEB ? '' : '<button data-cact="cparts">⬆ อัปโหลดข้อมูลสินค้า</button>'}<button data-cact="clink">🔗 คัดลอกลิงก์ตั้งค่า (ไม่รวมรหัสผ่าน)</button><button class="dng" data-cact="cout">ตัดการเชื่อมต่อ</button></div>` : ''}`);
 }
 async function cloudAfterConnect() {
-  const remote = await remoteRev(), hasLocal = Object.keys(state.racks).length > 0;
+  const remote = await remoteRev(), hasLocal = Object.values(store.whs).some(w => Object.keys(w.racks).length > 0);
   if (remote < 0) { if (hasLocal) { await cloudPushState(true); toast('อัปโหลดผังของเครื่องนี้ขึ้นคลาวด์แล้ว'); } }
   else if (hasLocal && !confirm('บนคลาวด์มีผังอยู่แล้ว และเครื่องนี้ก็มีผังอยู่\nตกลง = ใช้ผังจากคลาวด์ (ผังในเครื่องนี้จะถูกแทนที่)\nยกเลิก = อัปโหลดผังเครื่องนี้ไปทับบนคลาวด์')) await cloudPushState(true);
   else await cloudPullState();
