@@ -1,0 +1,1204 @@
+<!doctype html>
+<html lang="th"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
+<meta name="theme-color" content="#0b1220"><meta name="apple-mobile-web-app-capable" content="yes">
+<title>แผนที่คลังอะไหล่ 3D</title>
+<style>html,body{margin:0;height:100%;background:#0b1220}</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head><body>
+<noscript>ต้องเปิด JavaScript</noscript>
+<script>window.__WH_WEB=true;</script>
+<script>
+(function () {
+'use strict';
+const IS_WEB = !!window.__WH_WEB;   /* true = เวอร์ชันเว็บ (index.html) บนมือถือ/iPad/คอม */
+if (window.top !== window.self) return;
+if (document.getElementById('hd-wh3d-host')) return;
+if (typeof THREE === 'undefined') { console.error('[WH3D] ไม่พบ three.js (ตรวจอินเทอร์เน็ต)'); return; }
+
+/* ======================================================================
+   โครงสร้างคลัง
+   แล็ค FL## (กว้าง 120 ซม.) → ชั้น ST## (ST01 = บนสุด) → กล่อง
+   1 ชั้น = 7 ตำแหน่ง (เรียงจากซ้ายไปขวา) × 4 ตำแหน่งกล่อง = สูงสุด 28 ใบ
+     LF = ล่าง-หน้า   LB = ล่าง-หลัง   UF = บน-หน้า   UB = บน-หลัง   (ซ้อนกัน 7 ซ้อน 7 และหน้า/หลัง)
+     ชื่อกล่อง เช่น LF3 = ล่าง-หน้า ตำแหน่งที่ 3 (ตำแหน่ง 1 = ซ้ายสุดเมื่อยืนหันหน้าเข้าแล็ค)
+   ====================================================================== */
+const KEY = 'hd_wh3d_v1';
+const N = 7, W = 120, D = 50, H = 200, Y0 = 6, PITCH = W / N, MAXT = 6;
+const BW = 15.4, BD = 21, HB = 17, HF = 8, RB = 18, ZF = 12.5, ZB = -12.5;   /* ขนาดกล่อง / ระยะยกชั้นบน / ตำแหน่งลึกของแถวหน้า-หลัง */
+const GROUPS = ['UB', 'UF', 'LB', 'LF'];   /* เรียงจากบน-หลังไปล่าง-หน้า */
+const STAT = {
+  out:  { c: 0xe53935, t: 'หมด' },
+  low:  { c: 0xff9800, t: 'ต่ำกว่า Min' },
+  unk:  { c: 0x9e9e9e, t: 'ไม่พบข้อมูล' },
+  over: { c: 0x8e6bd8, t: 'เกิน Max' },
+  ok:   { c: 0x43a047, t: 'ปกติ' },
+  none: { c: 0x3b82f6, t: 'มีของ (ไม่มี Min/Max)' }
+};
+const RANK = { out: 5, low: 4, unk: 3, over: 2, ok: 1, none: 0 };
+const hex = c => '#' + c.toString(16).padStart(6, '0');
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const pad2 = n => String(n).padStart(2, '0');
+
+/* ===== เก็บผัง (GM storage + localStorage) ===== */
+const gmGet = (k, d) => { try { return typeof GM_getValue === 'function' ? GM_getValue(k, d) : d; } catch (e) { return d; } };
+const gmSet = (k, v) => { try { if (typeof GM_setValue === 'function') GM_setValue(k, v); } catch (e) {} };
+function loadState() {
+  let s = gmGet(KEY, null);
+  if (!s) { try { s = localStorage.getItem(KEY); } catch (e) {} }
+  if (typeof s === 'string') { try { s = JSON.parse(s); } catch (e) { s = null; } }
+  return s && s.racks ? s : { racks: {} };
+}
+/* แปลงข้อมูลจากเวอร์ชันเก่า: F1-7/B1-7 อยู่ที่เดิม, LF/LB (ซ้าย) -> F/B 1-7, RF/RB (ขวา) -> F/B 8-14 */
+function migrate(s) {
+  s.snap = s.snap || 10; s.perRow = s.perRow || 3; if (s.lockShelf === undefined) s.lockShelf = true;
+  for (const r of Object.keys(s.racks)) {
+    const R = s.racks[r]; R.tiers = Math.min(MAXT, Math.max(1, R.tiers || 5)); R.shelves = R.shelves || {};
+    for (const t of Object.keys(R.shelves)) {
+      const T = R.shelves[t]; T.open = T.open || []; const nb = {};
+      for (const k of Object.keys(T.bins || {})) {
+        let nk = null, m = /^(LF|LB|UF|UB)([1-7])$/.exec(k);
+        if (m) nk = k;
+        else if ((m = /^([LR])?([FB])(\d+)$/.exec(k))) {   /* รุ่นเก่า: F/B 1-14 หรือ L/R + F/B 1-7 */
+          const n = +m[3] + (m[1] === 'R' ? 7 : 0);
+          if (n >= 1 && n <= 7) nk = (m[2] === 'F' ? 'LF' : 'UB') + n; else if (n <= 14) nk = (m[2] === 'F' ? 'LB' : 'UF') + (n - 7);
+        }
+        if (!nk) continue; nb[nk] = (nb[nk] || []).concat(T.bins[k]);
+      }
+      T.bins = nb;
+    }
+  }
+  return s;
+}
+let state = migrate(loadState());
+function saveLocal() { const j = JSON.stringify(state); gmSet(KEY, j); try { localStorage.setItem(KEY, j); } catch (e) {} }
+function save() { saveLocal(); if (typeof cloudOn === 'function' && cloudOn()) schedulePush(); }
+
+/* ======================================================================
+   ข้อมูลสินค้าจาก hedongtech.com  (/api/v1/parts)
+   ====================================================================== */
+let parts = [], bySku = new Map(), bySpn = new Map(), rawFirst = null;
+
+function flat(o, pre, out, d) {
+  pre = pre || ''; out = out || {}; d = d || 0;
+  if (o == null || d > 4) return out;
+  if (Array.isArray(o)) { o.slice(0, 3).forEach((v, i) => flat(v, pre + i + '.', out, d + 1)); return out; }
+  if (typeof o === 'object') { for (const k in o) flat(o[k], pre + k + '.', out, d + 1); return out; }
+  out[pre.slice(0, -1)] = o; return out;
+}
+const lastSeg = k => k.split('.').pop().toLowerCase();
+const isNum = v => v !== null && v !== '' && v !== undefined && typeof v !== 'boolean' && !isNaN(Number(v));
+function firstKey(f, test) { for (const k in f) { if (isNum(f[k]) && test(k, lastSeg(k))) return k; } return null; }
+
+function norm(p) {
+  const f = flat(p), src = {};
+  const sv = (...ks) => { for (const k of ks) { const v = f[k]; if (v !== undefined && v !== null && v !== '') return String(v); } return ''; };
+  const sku = sv('sku', 'SKU').trim();
+  const spn = sv('spn', 'sap_code', 'sap', 'SPN').trim();
+  const name = sv('name', 'name_en', 'name_th', 'title', 'part_name', 'description');
+  /* จำนวน = คงเหลือ (available) + จอง (reserved) */
+  const kA = firstKey(f, (k, l) => /avail/i.test(k) && !/min|max/i.test(k));
+  const kR = firstKey(f, (k, l) => /reserv/i.test(k) && !/min|max/i.test(k));
+  let qty = 0;
+  if (kA || kR) { qty = (kA ? Number(f[kA]) : 0) + (kR ? Number(f[kR]) : 0); src.qty = [kA, kR].filter(Boolean).join(' + '); }
+  else {
+    const kQ = firstKey(f, (k, l) => /^(qty|quantity|stock|stock_?qty|on_?hand|balance|total_?stock|total_?qty|current_?stock|in_?stock)$/.test(l));
+    if (kQ) { qty = Number(f[kQ]); src.qty = kQ; }
+  }
+  const kMin = firstKey(f, (k, l) => /^(min|min_?(stock|qty|quantity|level|stock_?level)|minimum(_?(stock|qty|quantity))?|reorder_?(point|level)|safety_?stock)$/.test(l));
+  const kMax = firstKey(f, (k, l) => /^(max|max_?(stock|qty|quantity|level|stock_?level)|maximum(_?(stock|qty|quantity))?)$/.test(l));
+  let min = kMin ? Number(f[kMin]) : null, max = kMax ? Number(f[kMax]) : null;
+  if (!min || min <= 0) min = null; if (!max || max <= 0) max = null;
+  src.min = kMin || ''; src.max = kMax || '';
+  let img = '', kI = '';
+  for (const k in f) {
+    if (/image|img|photo|picture|thumb/i.test(k) && typeof f[k] === 'string' && f[k] && /[\/.]/.test(f[k])) { img = f[k]; kI = k; break; }
+  }
+  if (img && !/^(https?:|data:|\/\/)/i.test(img)) img = location.origin + (img[0] === '/' ? '' : '/') + img;
+  src.img = kI;
+  return { sku, spn, name, qty: isFinite(qty) ? qty : 0, min, max, img, _h: (sku + ' ' + spn + ' ' + name).toLowerCase(), _src: src };
+}
+function authHeaders() {
+  let t = null; try { t = localStorage.getItem('hedong_v1_auth_token'); } catch (e) {}
+  if (t) { try { const j = JSON.parse(t); if (typeof j === 'string') t = j; else if (j && typeof j === 'object') t = j.token || j.access_token || j.accessToken || t; } catch (e) {} }
+  const h = { Accept: 'application/json' }; if (t) h.Authorization = 'Bearer ' + t; return h;
+}
+function indexParts(arr) {
+  parts = arr;
+  parts.sort((a, b) => (a.sku || a.spn).localeCompare(b.sku || b.spn, 'en', { numeric: true }));
+  bySku = new Map(); bySpn = new Map();
+  parts.forEach(p => { if (p.sku) bySku.set(p.sku.toLowerCase(), p); if (p.spn) bySpn.set(p.spn.toLowerCase(), p); });
+}
+async function loadParts() {
+  setStatus('กำลังโหลดข้อมูลสินค้า...');
+  const hd = authHeaders(); let page = 1, pages = 1; const all = [], seen = new Set();
+  do {
+    const r = await fetch('/api/v1/parts' + (page > 1 ? '?page=' + page : ''), { headers: hd, credentials: 'include' });
+    if (!r.ok) throw new Error('HTTP ' + r.status + ' (ล็อกอิน hedongtech.com อยู่หรือไม่?)');
+    const j = await r.json();
+    let arr = Array.isArray(j) ? j : (j.data || j.items || j.parts || j.results || []);
+    if (arr && !Array.isArray(arr) && Array.isArray(arr.data)) arr = arr.data;
+    if (!Array.isArray(arr)) arr = [];
+    let fresh = 0;
+    for (const p of arr) { const id = p.id != null ? p.id : (p.sku || JSON.stringify(p).slice(0, 80)); if (!seen.has(id)) { seen.add(id); all.push(p); fresh++; } }
+    if (page === 1) rawFirst = arr[0] || null;
+    const m = j.meta || j.pagination || j;
+    pages = Number(m.last_page || m.total_pages || m.totalPages || m.pages || 1) || 1;
+    if (!fresh) break;
+    page++; setStatus('โหลดแล้ว ' + all.length + ' รายการ...');
+  } while (page <= pages && page <= 300);
+  indexParts(all.map(norm).filter(p => p.sku || p.spn));
+  setStatus('โหลดข้อมูลแล้ว ' + parts.length + ' รหัส');
+}
+const findPart = c => { const k = String(c).trim().toLowerCase(); return bySku.get(k) || bySpn.get(k) || null; };
+const keyOf = c => { const p = findPart(c); return (p ? (p.sku || p.spn) : String(c).trim()).toLowerCase(); };
+function status(p) {
+  if (p.qty <= 0) return 'out';
+  if (p.min != null && p.qty < p.min) return 'low';
+  if (p.max != null && p.qty > p.max) return 'over';
+  return (p.min != null || p.max != null) ? 'ok' : 'none';
+}
+function agg(codes) {   /* หลายรหัสในกล่องเดียว: ใช้สถานะที่แย่ที่สุด */
+  let best = 'none', br = -1;
+  for (const c of codes) { const p = findPart(c); const s = p ? status(p) : 'unk'; if (RANK[s] > br) { br = RANK[s]; best = s; } }
+  return best;
+}
+function suggest(tok) {
+  tok = String(tok || '').toLowerCase(); if (tok.length < 2) return [];
+  const out = []; for (const p of parts) { if (p._h.includes(tok)) { out.push(p); if (out.length >= 8) break; } } return out;
+}
+
+/* ======================================================================
+   คลาวด์กลาง (Supabase ฟรี): เก็บผัง + ข้อมูลสินค้า ให้เปิดดูได้ทุกเครื่อง
+   ====================================================================== */
+const CK = 'hd_wh3d_cloud';
+let cloud = (() => { let c = gmGet(CK, null); if (!c) { try { c = localStorage.getItem(CK); } catch (e) {} } if (typeof c === 'string') { try { c = JSON.parse(c); } catch (e) { c = null; } } return c || {}; })();
+function cloudSaveCfg() { const j = JSON.stringify(cloud); gmSet(CK, j); try { localStorage.setItem(CK, j); } catch (e) {} }
+const cloudOn = () => !!(cloud.url && cloud.key && cloud.refresh);
+let cloudConflict = false, pushT = 0;
+function xfetch(url, o) {   /* ในสคริปต์ใช้ GM_xmlhttpRequest (ไม่ติด CSP/CORS ของเว็บ), ในเว็บใช้ fetch */
+  o = o || {};
+  if (typeof GM_xmlhttpRequest === 'function') return new Promise((res, rej) => GM_xmlhttpRequest({
+    method: o.method || 'GET', url, headers: o.headers, data: o.body, timeout: 60000,
+    onload: r => res({ ok: r.status >= 200 && r.status < 300, status: r.status, text: async () => r.responseText, json: async () => JSON.parse(r.responseText || 'null') }),
+    onerror: () => rej(new Error('เชื่อมต่อคลาวด์ไม่ได้ (ตรวจอินเทอร์เน็ต/ที่อยู่ URL)')), ontimeout: () => rej(new Error('คลาวด์ตอบช้าเกินไป'))
+  }));
+  return fetch(url, o);
+}
+async function authCall(grant, body) {
+  const r = await xfetch(cloud.url + '/auth/v1/token?grant_type=' + grant, { method: 'POST', headers: { apikey: cloud.key, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error_description || j.msg || j.message || ('HTTP ' + r.status));
+  cloud.token = j.access_token; cloud.refresh = j.refresh_token; cloud.exp = Date.now() + (j.expires_in || 3600) * 1000 - 60000; cloudSaveCfg();
+}
+async function cloudLogin(email, pw) { await authCall('password', { email, password: pw }); cloud.email = email; cloudSaveCfg(); }
+async function cloudReq(path, o) {
+  o = o || {};
+  if (!cloud.token || Date.now() > (cloud.exp || 0)) await authCall('refresh_token', { refresh_token: cloud.refresh });
+  const h = Object.assign({ apikey: cloud.key, Authorization: 'Bearer ' + cloud.token, 'Content-Type': 'application/json' }, o.headers || {});
+  const r = await xfetch(cloud.url + '/rest/v1/' + path, { method: o.method || 'GET', headers: h, body: o.body });
+  if (!r.ok) { let t = ''; try { t = await r.text(); } catch (e) {} throw new Error('คลาวด์ตอบ ' + r.status + (t ? ': ' + t.slice(0, 140) : '')); }
+  return r;
+}
+async function remoteRev() { const a = await (await cloudReq('wh_state?id=eq.main&select=rev')).json(); return a.length ? (+a[0].rev || 0) : -1; }
+async function cloudPullState() {
+  const a = await (await cloudReq('wh_state?id=eq.main&select=data,rev')).json();
+  if (!a.length) return false;
+  state = migrate(a[0].data); cloud.baseRev = +a[0].rev || 0; cloud.dirty = false; cloudSaveCfg(); cloudConflict = false;
+  saveLocal(); sel = null; ensurePos(); build(); fitAll(); renderAll(); updateLockBtn(); return true;
+}
+async function cloudPushState(force) {
+  const rr = await remoteRev();
+  if (!force && rr > (cloud.baseRev || 0)) { cloudConflict = true; setStatus('⚠ ผังบนคลาวด์ใหม่กว่า'); toast('ผังบนคลาวด์ถูกแก้จากเครื่องอื่น กดปุ่ม ☁ เพื่อเลือก "ดึงจากคลาวด์" หรือ "ทับด้วยเครื่องนี้"'); return false; }
+  const rev = Date.now();
+  await cloudReq('wh_state', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 'main', data: state, rev, updated_at: new Date().toISOString() }) });
+  cloud.baseRev = rev; cloud.dirty = false; cloudConflict = false; cloudSaveCfg(); setStatus('☁ บันทึกผังแล้ว'); return true;
+}
+function schedulePush() {
+  cloud.dirty = true; cloudSaveCfg(); clearTimeout(pushT); setStatus('☁ รอส่งผัง...');
+  pushT = setTimeout(() => { cloudPushState(false).catch(e => setStatus('☁ ส่งผังไม่สำเร็จ: ' + e.message)); }, 1500);
+}
+async function cloudPushParts() {
+  if (!parts.length) throw new Error('ยังไม่มีข้อมูลสินค้า');
+  const rows = parts.map(p => [p.sku, p.spn, p.name, p.qty, p.min, p.max, p.img]);
+  await cloudReq('wh_parts', { method: 'POST', headers: { Prefer: 'resolution=merge-duplicates,return=minimal' }, body: JSON.stringify({ id: 'main', data: { t: Date.now(), rows }, updated_at: new Date().toISOString() }) });
+  setStatus('☁ อัปโหลดข้อมูลสินค้า ' + rows.length + ' รหัสแล้ว');
+}
+async function cloudPullParts() {
+  const a = await (await cloudReq('wh_parts?id=eq.main&select=data')).json();
+  if (!a.length) return false;
+  indexParts(a[0].data.rows.map(x => ({ sku: x[0] || '', spn: x[1] || '', name: x[2] || '', qty: +x[3] || 0, min: x[4], max: x[5], img: x[6] || '', _h: ((x[0] || '') + ' ' + (x[1] || '') + ' ' + (x[2] || '')).toLowerCase(), _src: {} })));
+  cloud.partsT = a[0].data.t; cloudSaveCfg(); setStatus('ข้อมูลสินค้า ' + parts.length + ' รหัส · อัปเดต ' + new Date(a[0].data.t).toLocaleString('th-TH')); return true;
+}
+async function cloudSync() {   /* เรียกตอนเปิด/กลับมาที่หน้าจอ: ส่งของที่ค้าง หรือดึงผังที่ใหม่กว่า */
+  if (!cloudOn()) return;
+  try {
+    if (cloud.dirty) { await cloudPushState(false); return; }
+    const rr = await remoteRev();
+    if (rr > (cloud.baseRev || 0)) { await cloudPullState(); toast('อัปเดตผังจากคลาวด์แล้ว'); }
+  } catch (e) { setStatus('☁ ' + e.message); }
+}
+
+/* ======================================================================
+   ผัง: แล็ค / ชั้น / กล่อง และตำแหน่งแล็คบนพื้น
+   ====================================================================== */
+function rackIdx() { return Object.keys(state.racks).sort((a, b) => a - b); }
+function getT(r, t) { const R = state.racks[r]; R.shelves = R.shelves || {}; return R.shelves[t] || (R.shelves[t] = { bins: {}, open: [] }); }
+function listOf(r, t, slot) { const T = getT(r, t); return slot ? T.bins[slot] : T.open; }
+function* locs() {   /* ทุกตำแหน่งที่มีรหัสอยู่ */
+  for (const r of rackIdx()) {
+    const R = state.racks[r];
+    for (let t = 1; t <= R.tiers; t++) {
+      const T = R.shelves && R.shelves[t]; if (!T) continue;
+      for (const s in T.bins) if (T.bins[s].length) yield { r, t, slot: s, codes: T.bins[s] };
+      if (T.open && T.open.length) yield { r, t, slot: null, codes: T.open };
+    }
+  }
+}
+const GNAME = { LF: 'ล่าง-หน้า', LB: 'ล่าง-หลัง', UF: 'บน-หน้า', UB: 'บน-หลัง' };
+const slotName = s => GNAME[s.slice(0, 2)] + ' ตำแหน่ง ' + s.slice(2);
+const locLabel = l => 'FL' + l.r + ' · ST' + pad2(l.t) + ' · ' + (l.slot ? slotName(l.slot) : 'พื้นชั้น (ไม่มีกล่อง)');
+function placedKeys() { const s = new Set(); for (const l of locs()) l.codes.forEach(c => s.add(keyOf(c))); return s; }
+
+/* ---- ตำแหน่งแล็คบนพื้น: x, y (ซม.) แผนผังมองจากด้านบน y เพิ่ม = ไกลออกไป (z ใน 3D = -y), rot = 0/90/180/270 ตามเข็มนาฬิกา ---- */
+const snapV = v => Math.round(v / state.snap) * state.snap;
+const gapX = () => Math.ceil((W + 30) / state.snap) * state.snap, gapY = () => Math.ceil((D + 90) / state.snap) * state.snap;
+const rackOrigin = r => ({ x: state.racks[r].x, z: -state.racks[r].y });
+const rackPhi = r => -(state.racks[r].rot || 0) * Math.PI / 180;
+function worldPos(r, lx, ly, lz) {
+  const o = rackOrigin(r), a = rackPhi(r), c = Math.cos(a), s = Math.sin(a);
+  return { x: o.x + lx * c + lz * s, y: ly, z: o.z - lx * s + lz * c };
+}
+function footprint(x, y, rot) { const sw = (rot % 180) ? D : W, sd = (rot % 180) ? W : D; return { x0: x - sw / 2, x1: x + sw / 2, y0: y - sd / 2, y1: y + sd / 2 }; }
+function overlapWith(skip, x, y, rot) {
+  const a = footprint(x, y, rot);
+  for (const r of rackIdx()) {
+    if (r === skip) continue; const R = state.racks[r]; if (R.x == null) continue; const b = footprint(R.x, R.y, R.rot || 0);
+    if (a.x0 < b.x1 - 0.5 && a.x1 > b.x0 + 0.5 && a.y0 < b.y1 - 0.5 && a.y1 > b.y0 + 0.5) return r;
+  }
+  return null;
+}
+function freeSpot(skip) {
+  const pr = Math.max(1, state.perRow || 3);
+  for (let i = 0; i < 400; i++) { const x = snapV((i % pr) * gapX()), y = snapV(Math.floor(i / pr) * gapY()); if (!overlapWith(skip, x, y, 0)) return { x, y }; }
+  return { x: 0, y: 0 };
+}
+function ensurePos() {
+  for (const r of rackIdx()) { const R = state.racks[r]; if (R.x == null || R.y == null) { R.x = null; R.y = null; } if (R.rot == null) R.rot = 0; }
+  for (const r of rackIdx()) { const R = state.racks[r]; if (R.x == null) { const p = freeSpot(r); R.x = p.x; R.y = p.y; } }
+}
+const shelfY = (r, t) => { const n = state.racks[r].tiers; return Y0 + (n - t) * ((H - 8) / n); };
+const kScale = r => { const n = state.racks[r].tiers; return Math.min(1, ((H - 8) / n - 4) / (RB + HB + 2)); };
+function slotLocal(r, t, slot) {   /* พิกัดกล่องในระบบของแล็ค (ฐานล่างของกล่อง) */
+  const n = +slot.slice(2), k = kScale(r), up = slot[0] === 'U', back = slot[1] === 'B';
+  return { x: -W / 2 + PITCH * (n - 0.5), y: shelfY(r, t) + 1.5 + (up ? RB * k : 0), z: back ? ZB : ZF, k };
+}
+
+/* ---- แก้ไขกล่อง ---- */
+function commit() { save(); build(); renderAll(); }
+function keysOf(rows, a, b) { const ks = []; for (const row of rows) for (let n = a; n <= b; n++) ks.push(row + n); return ks; }
+const PRESETS = { full: () => keysOf(GROUPS, 1, N), low14: () => keysOf(['LF', 'LB'], 1, N), low7: () => keysOf(['LF'], 1, N), none: () => [] };
+const PRESET_NAME = { full: 'เต็ม 28 ใบ', low14: 'ระดับล่าง 14 ใบ', low7: 'ล่าง-หน้า 7 ใบ', none: 'ไม่มีกล่อง' };
+function codesIn(T, keys) { return keys.reduce((a, k) => a + (T.bins[k] ? T.bins[k].length : 0), 0); }
+function newRack(k, tiers, preset) {
+  state.racks[k] = { tiers, shelves: {}, x: null, y: null, rot: 0 };
+  const p = freeSpot(k); state.racks[k].x = p.x; state.racks[k].y = p.y;
+  for (let t = 1; t <= tiers; t++) { const T = getT(k, t); PRESETS[preset || 'none']().forEach(key => { T.bins[key] = []; }); }
+}
+function lostIfSet(r, tiers, want) {   /* จำนวนรหัสที่จะหลุดถ้าชั้นเหล่านี้เหลือเฉพาะกล่องใน want */
+  const w = new Set(want); let lost = 0;
+  for (const t of tiers) { const T = getT(r, t); lost += codesIn(T, Object.keys(T.bins).filter(k => !w.has(k))); }
+  return lost;
+}
+function applySet(r, tiers, want) {
+  const w = new Set(want);
+  for (const t of tiers) { const T = getT(r, t); Object.keys(T.bins).filter(k => !w.has(k)).forEach(k => delete T.bins[k]); want.forEach(k => { if (!T.bins[k]) T.bins[k] = []; }); }
+}
+const tiersOf = r => { const a = []; for (let t = 1; t <= state.racks[r].tiers; t++) a.push(t); return a; };
+function applyPreset(r, tiers, p) {
+  const want = PRESETS[p](), lost = lostIfSet(r, tiers, want);
+  if (lost && !confirm('จะลบกล่องที่มีรหัสอยู่ ' + lost + ' รายการ (รหัสจะกลับไปอยู่ในรายการ "ยังไม่ลงตำแหน่ง") ต้องการต่อไหม?')) return;
+  applySet(r, tiers, want); commit();
+}
+function delKeys(r, t, keys, what) {
+  const T = getT(r, t), have = keys.filter(k => T.bins[k]), lost = codesIn(T, have);
+  if (!have.length) { toast('ไม่มีกล่องให้ลบ'); return; }
+  if (lost && !confirm('ลบ' + what + ' (' + have.length + ' ใบ) ซึ่งมีรหัสอยู่ ' + lost + ' รายการ (รหัสจะกลับไปอยู่ในรายการ "ยังไม่ลงตำแหน่ง") ต้องการต่อไหม?')) return;
+  have.forEach(k => delete T.bins[k]); commit();
+}
+function addKeys(r, t, keys) { const T = getT(r, t); let n = 0; keys.forEach(k => { if (!T.bins[k]) { T.bins[k] = []; n++; } }); commit(); toast(n ? 'เพิ่มกล่อง ' + n + ' ใบ' : 'มีกล่องครบอยู่แล้ว'); }
+function toggleRow(r, t, row) {   /* ครบทั้งแถว = ลบทั้งแถว, ไม่ครบ = เติมให้ครบ */
+  const keys = keysOf([row], 1, N), T = getT(r, t);
+  if (keys.every(k => T.bins[k])) delKeys(r, t, keys, 'แถว' + GNAME[row] + 'ทั้งแถว'); else addKeys(r, t, keys);
+}
+function editRange(r, t, rows, a, b, add) {
+  a = Math.max(1, Math.min(N, Math.round(+a) || 1)); b = Math.max(1, Math.min(N, Math.round(+b) || N)); if (a > b) [a, b] = [b, a];
+  const keys = keysOf(rows.split(','), a, b);
+  if (add) addKeys(r, t, keys); else delKeys(r, t, keys, 'กล่องตำแหน่ง ' + a + '–' + b);
+}
+function removeStack(r, t, n) { delKeys(r, t, GROUPS.map(g => g + n), 'กล่องทุกใบที่ตำแหน่ง ' + n + ' (บน/ล่าง หน้า/หลัง)'); }
+
+/* ---- รหัสในกล่อง ---- */
+function putCodes(r, t, slot, tokens) {
+  const T = getT(r, t); let list;
+  if (slot) list = T.bins[slot] || (T.bins[slot] = []); else list = T.open;
+  let added = 0, dup = 0; const bad = [];
+  for (const raw of tokens) {
+    let p = findPart(raw);
+    if (!p && tokens.length === 1) { const sg = suggest(raw); if (sg.length) p = sg[0]; }
+    if (!p && parts.length) { bad.push(raw); continue; }
+    const code = p ? (p.sku || p.spn) : raw;
+    if (list.some(c => keyOf(c) === keyOf(code))) { dup++; continue; }
+    list.push(code); added++;
+  }
+  return { added, dup, bad };
+}
+function addCodes(s, str) {
+  const tokens = String(str).split(/[\s,;]+/).filter(Boolean);
+  const res = putCodes(s.r, s.t, s.slot, tokens);
+  commit();
+  const inp = $('#codeIn'); if (inp) inp.focus();
+  toast((res.added ? 'เพิ่ม ' + res.added + ' รหัส' : 'ไม่มีรหัสที่เพิ่ม') + (res.dup ? ' · ซ้ำ ' + res.dup : '') + (res.bad.length ? ' · ไม่พบ: ' + res.bad.join(', ') : ''));
+}
+function removeCode(s, code) {
+  const list = listOf(s.r, s.t, s.slot); if (!list) return;
+  const i = list.findIndex(c => keyOf(c) === keyOf(code)); if (i >= 0) list.splice(i, 1); commit();
+}
+let moveSrc = null;   /* โหมดย้ายรหัส: {code, r, t, slot} */
+function doMove(target) {
+  const src = moveSrc, same = target.r === src.r && target.t === src.t && (target.slot || null) === (src.slot || null);
+  if (same) { toast('เป็นตำแหน่งเดิม คลิกตำแหน่งปลายทางอื่น'); return; }
+  if (target.slot && !getT(target.r, target.t).bins[target.slot]) { toast('ปลายทางยังไม่มีกล่อง กดเพิ่มกล่องก่อน หรือเลือกกล่องอื่น'); return; }
+  const from = listOf(src.r, src.t, src.slot), i = from ? from.findIndex(c => keyOf(c) === keyOf(src.code)) : -1; if (i >= 0) from.splice(i, 1);
+  putCodes(target.r, target.t, target.slot, [src.code]);
+  moveSrc = null; sel = target; commit(); toast('ย้าย ' + src.code + ' ไปที่ ' + locLabel(target) + ' แล้ว');
+}
+
+/* ---- ตำแหน่ง/หมุนแล็ค ---- */
+function moveRack(r, x, y, rot) {
+  const R = state.racks[r]; x = snapV(x); y = snapV(y); rot = ((Math.round(rot) % 360) + 360) % 360;
+  const c = overlapWith(r, x, y, rot);
+  if (c) { toast('ย้าย/หมุนไม่ได้ เพราะชนกับแล็ค FL' + c); renderDetail(); return false; }
+  R.x = x; R.y = y; R.rot = rot; commit(); return true;
+}
+
+/* ---- นำเข้าจากตาราง: แล็ค | ชั้น | กล่อง | รหัส (กล่อง = LF1–LF7, LB.., UF.., UB.. หรือ - สำหรับพื้นชั้น) ---- */
+function parseSlot(k) {
+  k = String(k || '').trim();
+  if (/^(|-|–|พื้น|พื้นชั้น|floor|open|0)$/i.test(k)) return { floor: true };
+  let m = /^(LF|LB|UF|UB)(\d)$/i.exec(k); if (m && +m[2] >= 1 && +m[2] <= N) return { slot: m[1].toUpperCase() + (+m[2]) };
+  m = /^(\d)$/.exec(k); if (m && +m[1] >= 1 && +m[1] <= N) return { slot: 'LF' + (+m[1]) };
+  m = /^([FB])(\d{1,2})$/i.exec(k); if (m && +m[2] >= 1 && +m[2] <= 14) { const f = m[1].toUpperCase() === 'F', n = +m[2]; return { slot: n <= 7 ? (f ? 'LF' : 'UB') + n : (f ? 'LB' : 'UF') + (n - 7) }; }   /* รูปแบบรุ่นก่อน */
+  return null;
+}
+function importTable(text) {
+  const rep = { rows: 0, ok: 0, added: 0, dup: 0, bad: new Set(), errs: [], racksNew: [] };
+  text = String(text).replace(/^\ufeff/, '').replace(/"/g, '');
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let rk, tr, sk, codesStr;
+    if (/[\t,;]/.test(line)) { const c = line.split(/[\t,;]/).map(x => x.trim()); rk = c[0]; tr = c[1]; sk = c[2]; codesStr = c[3] || ''; }
+    else {
+      const tk = line.trim().split(/\s+/); rk = tk[0]; tr = tk[1]; sk = tk[2]; codesStr = tk.slice(3).join(' ');
+      if (sk != null && !parseSlot(sk)) { codesStr = tk.slice(2).join(' '); sk = '-'; }   /* ไม่ใส่ช่อง = พื้นชั้น */
+    }
+    if (!/^(FL)?\d+$/i.test(rk || '')) continue;                    /* หัวตารางหรือบรรทัดอื่นที่ไม่ใช่ข้อมูล */
+    rep.rows++;
+    const r = pad2(+rk.replace(/FL/i, '')), tm = /^(ST)?(\d+)$/i.exec(tr || ''), ps = parseSlot(sk);
+    if (!tm || !ps || +tm[2] < 1 || +tm[2] > MAXT) { rep.errs.push(line.trim()); continue; }
+    const t = +tm[2];
+    if (!state.racks[r]) { newRack(r, Math.max(5, t), 'none'); rep.racksNew.push(r); }
+    if (t > state.racks[r].tiers) state.racks[r].tiers = t;
+    const res = putCodes(r, t, ps.floor ? null : ps.slot, codesStr.split(/\s+/).filter(Boolean));
+    rep.added += res.added; rep.dup += res.dup; res.bad.forEach(b => rep.bad.add(b)); rep.ok++;
+  }
+  save(); build(); fitAll(); renderAll();
+  return rep;
+}
+
+/* ======================================================================
+   หน้าจอ (Shadow DOM เพื่อไม่ชนกับสไตล์ของเว็บ)
+   ====================================================================== */
+const host = document.createElement('div'); host.id = 'hd-wh3d-host';
+const root = host.attachShadow({ mode: 'open' });
+root.innerHTML = `
+<style>
+:host{all:initial}
+*{box-sizing:border-box;font-family:system-ui,-apple-system,"Noto Sans Thai",Sarabun,sans-serif}
+#fab{position:fixed;right:16px;bottom:16px;z-index:2147483000;padding:10px 16px;border-radius:24px;border:0;background:#1d4ed8;color:#fff;font-size:14px;cursor:pointer;box-shadow:0 2px 10px #0006}
+#ov{display:none;position:fixed;inset:0;z-index:2147483001;background:#0b1220;color:#e8eefc;flex-direction:column;font-size:14px}
+#ov.on{display:flex}
+#top{display:flex;gap:8px;align-items:center;padding:8px 12px;background:#131c31;border-bottom:1px solid #26334f;flex-wrap:wrap;position:relative}
+#top b{font-size:16px}
+#q{flex:1;min-width:190px;max-width:340px;padding:7px 10px;border-radius:8px;border:1px solid #33456b;background:#0b1220;color:#e8eefc;font-size:14px}
+button{cursor:pointer;border:1px solid #33456b;background:#1c2946;color:#e8eefc;border-radius:7px;padding:6px 10px;font-size:13px}
+button:hover{background:#26375e}
+button.pri{background:#1d4ed8;border-color:#1d4ed8}
+button.big{padding:10px 18px;font-size:15px}
+button.dng{border-color:#b33;color:#ff9a9a}
+button.warn{border-color:#d33;color:#ffb3b3}
+#bLock.on{background:#b45309;border-color:#b45309}
+#bLayout.on{background:#1d4ed8;border-color:#1d4ed8}
+#st{color:#9fb0cc;font-size:12px;margin-left:auto}
+#menu{display:none;position:absolute;right:70px;top:46px;background:#16213b;border:1px solid #33456b;border-radius:8px;padding:6px;z-index:20;flex-direction:column;gap:4px;min-width:230px}
+#menu.on{display:flex}#menu button{text-align:left;display:block}#menu button.mobonly{display:none}
+#main{flex:1;display:flex;min-height:0}
+aside{background:#101930;overflow:auto;padding:10px;flex:none}
+#left{width:320px;border-right:1px solid #26334f}#right{width:360px;border-left:1px solid #26334f}
+#stage{flex:1;position:relative;min-width:0}
+canvas{width:100%;height:100%;display:block;outline:none}
+canvas.mv{cursor:move}
+#rackbar{position:absolute;left:8px;top:8px;right:8px;display:flex;gap:5px;flex-wrap:wrap;z-index:3;pointer-events:none}
+#rackbar button{pointer-events:auto;padding:4px 9px;background:#16213bdd}
+#layoutbar{display:none;position:absolute;left:8px;right:8px;bottom:50px;z-index:3;background:#16213bee;border:1px solid #1d4ed8;border-radius:10px;padding:7px 10px;gap:10px;align-items:center;flex-wrap:wrap;font-size:13px}
+#layoutbar.on{display:flex}
+#layoutbar select{width:auto;display:inline-block;padding:4px}
+#legend{position:absolute;left:10px;bottom:10px;background:#101930cc;border:1px solid #26334f;border-radius:8px;padding:6px 8px;font-size:12px;display:flex;flex-wrap:wrap;gap:4px 10px;max-width:75%}
+#legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+#empty{display:none;position:absolute;inset:0;align-items:center;justify-content:center;z-index:4;pointer-events:none}
+#empty.on{display:flex}
+#empty .card{pointer-events:auto;background:#16213bf2;border:1px solid #33456b;border-radius:14px;padding:24px 28px;text-align:center;max-width:440px;line-height:1.6}
+#empty h3{margin:0 0 6px;font-size:20px}
+#tip{position:absolute;display:none;pointer-events:none;background:#000d;border:1px solid #33456b;border-radius:8px;padding:6px 9px;font-size:12px;max-width:300px;z-index:6;line-height:1.45}
+#toast{position:absolute;left:50%;bottom:56px;transform:translateX(-50%);background:#000d;padding:8px 14px;border-radius:8px;display:none;max-width:70%;z-index:7}
+h4{margin:2px 0 8px;font-size:14px}
+.mut{color:#9fb0cc;font-size:12px}
+.it{display:flex;gap:8px;padding:7px;border:1px solid #26334f;border-radius:8px;margin-bottom:6px;background:#16213b;align-items:flex-start}
+.it.sel{cursor:pointer}.it.sel:hover{border-color:#6ea0ff}
+.it img,.it .ph{width:54px;height:54px;object-fit:cover;border-radius:6px;background:#0b1220;flex:none}
+.it .m{flex:1;min-width:0;line-height:1.35;font-size:13px;word-break:break-word}
+.it .acts{display:flex;flex-direction:column;gap:4px}
+.chip{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;color:#fff}
+.row{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0;align-items:center}
+textarea,input[type=text],input[type=number],select{width:100%;padding:7px;border-radius:8px;border:1px solid #33456b;background:#0b1220;color:#e8eefc;font-size:14px}
+.row input[type=number]{width:64px}
+pre{white-space:pre-wrap;font-size:11px;background:#0b1220;padding:8px;border-radius:8px;max-height:55vh;overflow:auto}
+#right .tg{display:grid;grid-template-columns:62px repeat(7,1fr);gap:3px;align-items:center}
+.tgl{font-size:11px;color:#9fb0cc}
+.tc{padding:6px 0;border-radius:5px;border:1px solid #0006;color:#fff;font-weight:700;min-width:0}
+.tc.no{background:#1c2946;color:#6f86b3;border:1px dashed #33456b}
+.tc.on{outline:3px solid #ff2d95}
+canvas{touch-action:none}
+.mobonly{display:none}
+@media (max-width:860px){
+ .mobonly{display:inline-block}
+ #menu button.mobonly{display:block}
+ #top{padding:6px;gap:5px}#top b{display:none}#st{display:none}
+ button{padding:8px 10px;font-size:13px}
+ #q{min-width:90px;max-width:none;flex:1 1 90px}
+ .tx{display:none}
+ #top button{padding:8px 11px;font-size:15px}
+ #bTable,#bHelp{display:none}
+ #main{position:relative;flex-direction:column}
+ #stage{flex:1 1 0;min-height:0}
+ #left{display:none;position:absolute;left:0;top:0;bottom:0;width:min(88vw,330px);z-index:12;box-shadow:4px 0 16px #000a}
+ #left.open{display:block}
+ #right{display:none;width:auto;height:46vh;flex:none;border-left:0;border-top:2px solid #33456b}
+ #right.open{display:block}
+ #legend{display:none}
+ #layoutbar{bottom:8px}
+ #rackbar{top:4px}
+ #toast{bottom:12px}
+ .tc{padding:10px 0}
+}
+hr{border:0;border-top:1px solid #26334f;margin:10px 0}
+.pad{display:grid;grid-template-columns:repeat(3,48px);gap:4px;justify-content:start;margin:6px 0}
+.pad button{padding:8px 0;text-align:center}
+#md{display:none;position:fixed;inset:0;background:#000a;z-index:30;align-items:center;justify-content:center}
+#md.on{display:flex}
+#md .box{background:#131c31;border:1px solid #33456b;border-radius:14px;padding:20px 22px;width:min(600px,94vw);max-height:90vh;overflow:auto;line-height:1.6}
+#md h3{margin:0 0 10px;font-size:18px}
+label.f{display:block;margin:10px 0 4px;color:#c7d3ea;font-size:13px}
+ol{padding-left:20px;margin:6px 0}li{margin:5px 0}
+code{background:#0b1220;padding:1px 6px;border-radius:5px}
+.banner{border:1px solid #f59e0b;background:#3a2a0a;border-radius:8px;padding:8px;margin-bottom:8px;font-size:13px}
+</style>
+<button id="fab">🗺 แผนที่คลัง 3D</button>
+<div id="ov">
+ <div id="top">
+  <button id="bList" class="mobonly" title="รายการรหัสที่ยังไม่ลงตำแหน่ง">☰</button><b>แผนที่คลัง 3D</b>
+  <input id="q" type="text" placeholder="ค้นหา SKU / SAP / ชื่อ (ไฮไลต์ในผัง)">
+  <button id="bRack" class="pri">+<span class="tx"> สร้างแล็ค</span></button>
+  <button id="bLayout">✥<span class="tx"> จัดวางแล็ค</span></button>
+  <button id="bLock" title="ล็อกชั้น: คลิกได้เฉพาะกล่อง ไม่เผลอไปโดนแผ่นชั้น">🔒 ล็อกชั้น</button>
+  <button id="bTable">📥<span class="tx"> นำเข้าตาราง</span></button>
+  <button id="bAlert">⚠<span class="tx"> แจ้งเตือน</span></button>
+  <button id="bMenu">⋯<span class="tx"> เพิ่มเติม</span></button>
+  <button id="bCloud" title="คลาวด์กลาง: ผังเดียวกันทุกเครื่อง">☁<span class="tx"> คลาวด์</span></button>
+  <button id="bPanel" class="mobonly" title="เปิด/ปิดแผงรายละเอียด">▤</button>
+  <button id="bHelp">?<span class="tx"> วิธีใช้</span></button>
+  <span id="st"></span>
+  <button id="bClose">✕ ปิด</button>
+  <div id="menu">
+   <button class="mobonly" data-act="newrack">+ สร้างแล็ค</button>
+   <button class="mobonly" data-cact="timport">📥 นำเข้าตาราง</button>
+   <button class="mobonly" data-act="help">? วิธีใช้</button>
+   <button data-act="load">⟳ รีเฟรชข้อมูลจาก hedongtech.com</button>
+   <button data-act="expcsv">ส่งออกตำแหน่งเป็น CSV (เปิดใน Excel)</button>
+   <button data-act="expjson">บันทึกสำรองผัง (ไฟล์ JSON)</button>
+   <button data-act="impjson">นำเข้าไฟล์สำรอง (JSON)</button>
+   <button data-act="diag">ตรวจข้อมูลที่ดึงมา</button>
+   <button data-cact="cpull">☁ ดึงผัง+สินค้าจากคลาวด์</button>
+   <button data-cact="cparts">☁ อัปโหลดข้อมูลสินค้าขึ้นคลาวด์</button>
+  </div>
+  <input id="fImp" type="file" accept=".json" style="display:none">
+ </div>
+ <div id="main">
+  <aside id="left"></aside>
+  <div id="stage">
+   <canvas id="cv"></canvas>
+   <div id="rackbar"></div>
+   <div id="layoutbar">
+    <b>โหมดจัดวางแล็ค</b> <span class="mut">ลากแล็คบนพื้นเพื่อย้าย · กด R หมุน · ลูกศร = ขยับทีละบล็อก</span>
+    <span>บล็อก <select id="snapSel"><option value="10">10 ซม.</option><option value="25">25 ซม.</option><option value="50">50 ซม.</option><option value="120">120 ซม.</option></select></span>
+    <span>แถวละ <input id="perRow" type="number" min="1" max="20" style="width:56px;display:inline-block;padding:4px"> แล็ค</span>
+    <button data-act="autolayout">จัดเรียงใหม่ทั้งหมด</button><button class="pri" data-act="layoutdone">เสร็จ</button>
+   </div>
+   <div id="empty"><div class="card"><h3>ยังไม่มีแล็คในผัง</h3><div class="mut" style="font-size:14px">เริ่มจากสร้างแล็คก่อน ใส่เลขแล็คได้ครั้งเดียวหลายแล็ค เช่น <code>1-10</code><br>จากนั้นคลิกกล่องในผังเพื่อใส่รหัสสินค้า</div><div class="row" style="justify-content:center;margin-top:14px"><button class="pri big" data-act="newrack">+ สร้างแล็ค</button><button class="big" data-act="help">? วิธีใช้</button></div></div></div>
+   <div id="legend"></div><div id="tip"></div><div id="toast"></div>
+  </div>
+  <aside id="right"></aside>
+ </div>
+ <div id="md"><div class="box" id="mdb"></div></div>
+</div>`;
+document.documentElement.appendChild(host);
+const $ = s => root.querySelector(s);
+const qv = () => $('#q').value.trim().toLowerCase();
+function setStatus(t) { $('#st').textContent = t; }
+let toastT; function toast(m) { const e = $('#toast'); e.textContent = m; e.style.display = 'block'; clearTimeout(toastT); toastT = setTimeout(() => e.style.display = 'none', 4200); }
+['keydown', 'keyup', 'keypress'].forEach(t => host.addEventListener(t, e => e.stopPropagation()));   /* กันปุ่มลัดของเว็บ hedongtech แย่งคีย์บอร์ด */
+$('#legend').innerHTML = Object.keys(STAT).map(k => `<span><i style="background:${hex(STAT[k].c)}"></i>${STAT[k].t}</span>`).join('') + '<span><i style="background:#ffd400"></i>ผลค้นหา</span><span>⚠ = หมด</span><span><i style="background:#1f55e0"></i>กล่องว่าง</span>';
+function modal(html) { $('#mdb').innerHTML = html; $('#md').classList.add('on'); }
+function closeModal() { $('#md').classList.remove('on'); }
+
+/* ======================================================================
+   3D
+   ====================================================================== */
+let renderer, scene, cam, world, ray, selH, gridG, raf = 0, glReady = false, dirty = true, lastKey = '';
+let pickables = [], binPick = [], rackBoxes = [], rackGroups = {};
+let th = 0.3, ph = 1.2, rad = 600, tg, tgG, radG = 600, layoutMode = false, drag = null, sel = null;
+let gInset, slopeA, gBin, gSlab, gShelf, gPost, gFoot, gArrow, gSticker, mFrame, mShelf, mSticker;
+const matC = {};
+const mat = (c, op, em) => { op = op == null ? 1 : op; em = em || 0; const k = c + '_' + op + '_' + em; return matC[k] || (matC[k] = new THREE.MeshLambertMaterial({ color: c, transparent: op < 1, opacity: op, emissive: em })); };
+const spC = {};
+function sprTex(text, bg, fg) {
+  const k = text + bg + fg; if (spC[k]) return spC[k];
+  const c = document.createElement('canvas'); c.width = 256; c.height = 96; const g = c.getContext('2d');
+  g.fillStyle = bg; g.beginPath(); if (g.roundRect) g.roundRect(4, 4, 248, 88, 16); else g.rect(4, 4, 248, 88); g.fill();
+  g.fillStyle = fg; g.font = 'bold 46px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(text, 128, 50);
+  return (spC[k] = new THREE.CanvasTexture(c));
+}
+function label(text, w, bg, fg, dt) {
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: sprTex(text, bg || 'rgba(255,255,255,.92)', fg || '#0b1220'), depthTest: !!dt }));
+  s.scale.set(w, w * 0.375, 1); s.renderOrder = 5; return s;
+}
+let warnT;
+function warnSprite() {
+  if (!warnT) {
+    const c = document.createElement('canvas'); c.width = c.height = 128; const g = c.getContext('2d');
+    g.fillStyle = '#ffc107'; g.strokeStyle = '#7a1010'; g.lineWidth = 8; g.beginPath(); g.moveTo(64, 8); g.lineTo(122, 116); g.lineTo(6, 116); g.closePath(); g.fill(); g.stroke();
+    g.fillStyle = '#7a1010'; g.font = 'bold 70px sans-serif'; g.textAlign = 'center'; g.fillText('!', 64, 104); warnT = new THREE.CanvasTexture(c);
+  }
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: warnT, depthTest: false })); s.scale.set(16, 16, 1); s.renderOrder = 6; return s;
+}
+function binGeom() {   /* กล่องใส่อะไหล่: ด้านหลังสูง ด้านหน้าเตี้ยลาดลง */
+  const sh = new THREE.Shape(); sh.moveTo(-BD / 2, 0); sh.lineTo(BD / 2, 0); sh.lineTo(BD / 2, HB); sh.lineTo(-BD / 2, HF); sh.closePath();
+  const g = new THREE.ExtrudeGeometry(sh, { depth: BW, bevelEnabled: false });
+  g.rotateY(Math.PI / 2); g.translate(-BW / 2, 0, 0); return g;
+}
+function makeGrid() {
+  if (gridG) { scene.remove(gridG); gridG.children.forEach(c => { c.geometry.dispose(); c.material.dispose(); }); }
+  gridG = new THREE.Group(); const S = 4000;
+  const fine = new THREE.GridHelper(S, S / state.snap, 0x26334f, 0x1c2844);
+  const coarse = new THREE.GridHelper(S, S / 100, 0x3a4a6b, 0x33456b); coarse.position.y = 0.05;
+  if (state.snap < 100) gridG.add(fine); gridG.add(coarse); scene.add(gridG); dirty = true;
+}
+function initGL() {
+  if (glReady) return; glReady = true;
+  gBin = binGeom(); gSlab = new THREE.BoxGeometry(W - 10, 12, D - 8); gShelf = new THREE.BoxGeometry(W, 3, D); gPost = new THREE.BoxGeometry(4, H, 4);
+  gFoot = new THREE.PlaneGeometry(W, D); gFoot.rotateX(-Math.PI / 2); gSticker = new THREE.PlaneGeometry(12, 4.5); gInset = new THREE.PlaneGeometry(BW - 4.6, BD * 0.62); gInset.rotateX(-Math.PI / 2); slopeA = Math.atan((HB - HF) / BD);
+  { const a = new THREE.Shape(); a.moveTo(-12, 0); a.lineTo(12, 0); a.lineTo(0, 14); a.closePath(); gArrow = new THREE.ShapeGeometry(a); gArrow.rotateX(-Math.PI / 2); }
+  mFrame = new THREE.MeshLambertMaterial({ color: 0x1e56c8 }); mShelf = new THREE.MeshLambertMaterial({ color: 0x2f6be0 }); mSticker = new THREE.MeshBasicMaterial({ color: 0xe8ff3a });
+  const cv = $('#cv'); cv.tabIndex = 0;
+  renderer = new THREE.WebGLRenderer({ canvas: cv, antialias: true });
+  renderer.setClearColor(0x0b1220);
+  scene = new THREE.Scene();
+  cam = new THREE.PerspectiveCamera(45, 1, 1, 8000);
+  scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+  const dl = new THREE.DirectionalLight(0xffffff, 0.6); dl.position.set(200, 500, 400); scene.add(dl);
+  makeGrid();
+  world = new THREE.Group(); scene.add(world);
+  selH = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)), new THREE.LineBasicMaterial({ color: 0xff2d95, depthTest: false }));
+  selH.renderOrder = 10; selH.visible = false; scene.add(selH);
+  ray = new THREE.Raycaster(); tg = new THREE.Vector3(); tgG = new THREE.Vector3();
+  const stage = $('#stage');
+  new ResizeObserver(() => { const w = stage.clientWidth, h = stage.clientHeight; if (!w || !h) return; renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); dirty = true; }).observe(stage);
+  let down = null, moved = 0, hoverBusy = false; const ptrs = new Map(); let pinch = 0;
+  const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), pt = new THREE.Vector3();
+  const setRay = e => { const r = cv.getBoundingClientRect(); ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), cam); };
+  const floorPt = (e, pl) => { setRay(e); return ray.ray.intersectPlane(pl || plane, pt) ? pt.clone() : null; };
+  cv.addEventListener('contextmenu', e => e.preventDefault());
+  cv.addEventListener('pointerdown', e => {
+    ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 2) { const v = [...ptrs.values()]; pinch = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y); down = null; drag = null; return; }
+    cv.focus(); cv.setPointerCapture(e.pointerId); $('#tip').style.display = 'none';
+    if (layoutMode && e.button === 0 && !e.shiftKey) {
+      setRay(e); const hit = ray.intersectObjects(rackBoxes, false)[0];
+      if (hit) {
+        const pl = new THREE.Plane(new THREE.Vector3(0, 1, 0), -hit.point.y), p = floorPt(e, pl);
+        if (p) { const rk = hit.object.userData.r, R = state.racks[rk]; drag = { r: rk, sx: R.x, sy: R.y, px: p.x, pz: p.z, pl, moved: false }; if (!sel || sel.r !== rk || sel.t !== 0) select({ r: rk, t: 0, slot: null }); return; }
+      }
+    }
+    down = { x: e.clientX, y: e.clientY, b: e.button, sh: e.shiftKey }; moved = 0;
+  });
+  cv.addEventListener('pointermove', e => {
+    if (ptrs.has(e.pointerId)) ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (ptrs.size === 2) { const v = [...ptrs.values()], d = Math.hypot(v[0].x - v[1].x, v[0].y - v[1].y); if (pinch > 0 && d > 0) radG = Math.min(3000, Math.max(50, radG * pinch / d)); pinch = d; return; }
+    if (drag) {
+      const p = floorPt(e, drag.pl); if (!p) return; const R = state.racks[drag.r];
+      const nx = snapV(drag.sx + (p.x - drag.px)), ny = snapV(drag.sy - (p.z - drag.pz));
+      if (nx !== R.x || ny !== R.y) { R.x = nx; R.y = ny; drag.moved = true; const g = rackGroups[drag.r]; if (g) g.position.set(R.x, 0, -R.y); updateSel(); const a = $('#rX'), b = $('#rY'); if (a) a.value = R.x; if (b) b.value = R.y; dirty = true; }
+      return;
+    }
+    if (!down) {
+      if (layoutMode || hoverBusy) return; hoverBusy = true;
+      requestAnimationFrame(() => { hoverBusy = false; hover(e); }); return;
+    }
+    const dx = e.clientX - down.x, dy = e.clientY - down.y; down.x = e.clientX; down.y = e.clientY; moved += Math.abs(dx) + Math.abs(dy);
+    if (down.b === 2 || down.sh) {
+      const k = rad * 0.0014, rt = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0), up = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1);
+      tgG.addScaledVector(rt, -dx * k).addScaledVector(up, dy * k); tg.copy(tgG);
+    } else { th -= dx * 0.006; ph = Math.min(1.55, Math.max(0.15, ph - dy * 0.006)); }
+  });
+  const endPtr = e => { ptrs.delete(e.pointerId); if (pinch) { if (!ptrs.size) pinch = 0; down = null; return true; } return false; };
+  cv.addEventListener('pointercancel', endPtr);
+  cv.addEventListener('pointerup', e => {
+    if (endPtr(e)) return;
+    if (drag) {
+      const d = drag; drag = null; const R = state.racks[d.r];
+      if (d.moved) { const c = overlapWith(d.r, R.x, R.y, R.rot || 0); if (c) { R.x = d.sx; R.y = d.sy; toast('วางตรงนั้นไม่ได้ ชนกับแล็ค FL' + c); } else save(); build(); renderAll(); }
+      return;
+    }
+    const was = down; down = null; if (was && moved < 6 && was.b === 0) pickAt(e);
+  });
+  cv.addEventListener('pointerleave', () => { $('#tip').style.display = 'none'; });
+  cv.addEventListener('wheel', e => { e.preventDefault(); radG = Math.min(3000, Math.max(50, radG * (1 + e.deltaY * 0.0012))); }, { passive: false });
+}
+function frame() {   /* วาดเฉพาะตอนมีการเปลี่ยนแปลง (ประหยัดเครื่อง) */
+  tg.lerp(tgG, 0.15); rad += (radG - rad) * 0.15;
+  const key = [tg.x.toFixed(2), tg.y.toFixed(2), tg.z.toFixed(2), rad.toFixed(2), th.toFixed(3), ph.toFixed(3)].join();
+  if (dirty || key !== lastKey) {
+    lastKey = key; dirty = false;
+    cam.position.set(tg.x + rad * Math.sin(ph) * Math.sin(th), tg.y + rad * Math.cos(ph), tg.z + rad * Math.sin(ph) * Math.cos(th));
+    cam.lookAt(tg); renderer.render(scene, cam);
+  }
+  raf = requestAnimationFrame(frame);
+}
+function fitAll() {
+  if (!glReady) return;
+  const rs = rackIdx(); if (!rs.length) { tgG.set(0, 90, 0); radG = 420; th = 0.3; ph = 1.2; return; }
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  rs.forEach(r => { const R = state.racks[r], f = footprint(R.x, R.y, R.rot || 0); x0 = Math.min(x0, f.x0); x1 = Math.max(x1, f.x1); y0 = Math.min(y0, f.y0); y1 = Math.max(y1, f.y1); });
+  tgG.set((x0 + x1) / 2, 90, -(y0 + y1) / 2); radG = Math.max(300, Math.max(x1 - x0, (y1 - y0) * 1.4) * 1.05 + 120); th = 0.3; ph = 1.2;
+}
+function flyTo(s) {
+  if (!state.racks[s.r]) return;
+  const phi = rackPhi(s.r); let p;
+  if (s.slot) { const l = slotLocal(s.r, s.t, s.slot); p = worldPos(s.r, l.x, l.y + 10, l.z); radG = 170; }
+  else if (s.t) { p = worldPos(s.r, 0, shelfY(s.r, s.t) + 10, 0); radG = 260; }
+  else { p = worldPos(s.r, 0, 95, 0); radG = 330; }
+  tgG.set(p.x, p.y, p.z); th = phi + 0.15; ph = 1.38;
+}
+function matchQ(code) {
+  const q = qv(); if (!q) return false; const p = findPart(code);
+  return (String(code).toLowerCase() + ' ' + (p ? p._h : '')).includes(q);
+}
+function build() {
+  if (!glReady) return;
+  ensurePos();
+  while (world.children.length) world.remove(world.children[0]);
+  pickables = []; binPick = []; rackBoxes = []; rackGroups = {}; const q = qv();
+  const colorFor = codes => {
+    if (q && codes.some(matchQ)) return mat(0xffd400, 1, 0x8a6d00);
+    return mat(STAT[agg(codes)].c, q ? 0.25 : 1);
+  };
+  for (const r of rackIdx()) {
+    const R = state.racks[r], n = R.tiers, k = kScale(r);
+    const g = new THREE.Group(); g.position.set(R.x, 0, -R.y); g.rotation.y = rackPhi(r); world.add(g); rackGroups[r] = g;
+    const add = (mesh, ud) => { mesh.userData = ud; g.add(mesh); pickables.push(mesh); if (ud.slot) binPick.push(mesh); return mesh; };
+    for (const px of [-1, 1]) for (const pz of [-1, 1]) { const p = new THREE.Mesh(gPost, mFrame); p.position.set(px * (W / 2 - 2), H / 2, pz * (D / 2 - 2)); g.add(p); }
+    const fp = new THREE.Mesh(gFoot, new THREE.MeshBasicMaterial({ color: 0x3b5fb0, transparent: true, opacity: 0.3 })); fp.position.y = 0.3; g.add(fp);
+    const hbk = new THREE.Mesh(new THREE.PlaneGeometry(W, 2), new THREE.MeshBasicMaterial({ color: 0x6f86b3 })); hbk.rotation.x = -Math.PI / 2; hbk.position.set(0, 0.4, -D / 2 - 2); g.add(hbk);   /* เส้นเทา = ด้านหลังแล็ค */
+    const ar = new THREE.Mesh(gArrow, new THREE.MeshBasicMaterial({ color: 0xffc400 })); ar.position.set(0, 0.4, D / 2 + 6); g.add(ar);   /* ลูกศรเหลือง = ด้านหน้าแล็ค (ทางเดิน) */
+    const hb = new THREE.Mesh(new THREE.BoxGeometry(W, H, D), new THREE.MeshBasicMaterial({ visible: false })); hb.position.y = H / 2; hb.userData = { r }; g.add(hb); rackBoxes.push(hb);
+    const rl = label('FL' + r, 50, 'rgba(29,78,216,.95)', '#fff'); rl.position.set(0, H + 20, 0); g.add(rl);
+    for (let t = 1; t <= n; t++) {
+      const y = shelfY(r, t), T = (R.shelves && R.shelves[t]) || { bins: {}, open: [] };
+      add(new THREE.Mesh(gShelf, mShelf), { r, t, slot: null }).position.set(0, y, 0);
+      const tl = label('FL' + r + ' - ST' + pad2(t), 32, '#ffffff', '#111', true); tl.position.set(-W / 2 + 22, y - 5, D / 2 + 1); tl.userData = { r, t, slot: null }; g.add(tl); pickables.push(tl);
+      if (T.open && T.open.length) {
+        add(new THREE.Mesh(gSlab, colorFor(T.open)), { r, t, slot: null }).position.set(0, y + 7.5, 0);
+        if (agg(T.open) === 'out') { const w = warnSprite(); w.position.set(0, y + 30, D / 2); g.add(w); }
+      }
+      for (const row of GROUPS) for (let i = 1; i <= N; i++) {
+        const slot = row + i, codes = T.bins[slot], p = slotLocal(r, t, slot);
+        if (!codes) { const gm = new THREE.Mesh(gBin, mat(0x9db4d8, 0.03)); gm.scale.y = k; add(gm, { r, t, slot }).position.set(p.x, p.y, p.z); continue; }   /* ช่องที่ไม่มีกล่อง: เงาจางๆ คลิกเพื่อเพิ่มกล่องได้ */
+        const m = new THREE.Mesh(gBin, codes.length ? colorFor(codes) : mat(0x1f55e0, 1));
+        const bk = slot[1] === 'B';   /* แถวหลัง: หันหลังชนกับแถวหน้า เปิดออกด้านหลังแล็ค */
+        m.scale.y = k; if (bk) m.rotation.y = Math.PI; add(m, { r, t, slot }).position.set(p.x, p.y, p.z);
+        { const dm = m.material, ic = dm.color.clone().multiplyScalar(0.42), im = new THREE.Mesh(gInset, mat(ic.getHex(), dm.opacity, 0)); im.rotation.x = slopeA; im.position.set(0, HB - (HB - HF) * ((-BD * 0.1 + BD / 2) / BD) + 0.35, -BD * 0.1); m.add(im); }   /* ช่องเปิดด้านบนกล่อง (ให้เห็นเป็นกล่องแยกใบ) */
+        const st = new THREE.Mesh(gSticker, mSticker); st.position.set(p.x, p.y + HF * k * 0.5, p.z + (bk ? -1 : 1) * (BD / 2 + 0.2)); if (bk) st.rotation.y = Math.PI; g.add(st);   /* ป้ายเหลืองหน้ากล่อง */
+        if (codes.length && agg(codes) === 'out') { const w = warnSprite(); w.position.set(p.x, p.y + HB * k + 10, p.z + (bk ? -4 : 4)); g.add(w); }
+      }
+    }
+  }
+  updateSel(); dirty = true;
+}
+function updateSel() {
+  if (!glReady) return; dirty = true;
+  if (!sel || !state.racks[sel.r]) { selH.visible = false; return; }
+  const phi = rackPhi(sel.r); let p, sc;
+  if (sel.slot) { const l = slotLocal(sel.r, sel.t, sel.slot); p = worldPos(sel.r, l.x, l.y + HB * l.k / 2, l.z); sc = [BW + 2, HB * l.k + 2, BD + 2]; }
+  else if (sel.t) { p = worldPos(sel.r, 0, shelfY(sel.r, sel.t) + 17, 0); sc = [W + 2, 36, D + 2]; }
+  else { p = worldPos(sel.r, 0, H / 2, 0); sc = [W + 3, H + 3, D + 3]; }
+  selH.position.set(p.x, p.y, p.z); selH.rotation.y = phi; selH.scale.set(sc[0], sc[1], sc[2]); selH.visible = true;
+}
+function rayHit(e) {
+  const r = $('#cv').getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), cam);
+  return ray.intersectObjects(state.lockShelf === false ? pickables : binPick, false)[0];   /* ล็อกชั้น = คลิก/ชี้ได้เฉพาะกล่อง ไม่โดนแผ่นชั้น/ป้าย ST */
+}
+function pickAt(e) { const h = rayHit(e); if (h) select({ r: h.object.userData.r, t: h.object.userData.t, slot: h.object.userData.slot }); }
+function hover(e) {
+  if (!glReady || !pickables.length) return; const h = rayHit(e), tip = $('#tip');
+  if (!h) { tip.style.display = 'none'; return; }
+  const u = h.object.userData, T = getT(u.r, u.t), codes = u.slot ? (T.bins[u.slot] || null) : T.open;
+  const rect = $('#stage').getBoundingClientRect();
+  let html = '<b>' + esc(locLabel({ r: u.r, t: u.t, slot: u.slot })) + '</b>';
+  if (codes === null) html += '<br><span class="mut">ไม่มีกล่องที่ช่องนี้</span>';
+  else if (!codes.length) html += '<br><span class="mut">ว่าง</span>';
+  else {
+    codes.slice(0, 5).forEach(c => { const p = findPart(c); html += '<br>' + esc(c) + (p ? ' · ' + esc(p.name).slice(0, 28) + ' · <b>' + p.qty + '</b>' : ' · ไม่พบข้อมูล'); });
+    if (codes.length > 5) html += '<br><span class="mut">… อีก ' + (codes.length - 5) + ' รหัส</span>';
+  }
+  tip.innerHTML = html; tip.style.display = 'block';
+  tip.style.left = Math.max(0, Math.min(rect.width - 310, e.clientX - rect.left + 14)) + 'px'; tip.style.top = Math.max(40, e.clientY - rect.top + 14) + 'px';
+}
+function select(s, fly) {
+  if (moveSrc && s.t > 0) { doMove(s); return; }
+  sel = s; updateSel(); if (fly) flyTo(s); renderDetail();
+  if (window.matchMedia('(max-width:860px)').matches) $('#right').classList.add('open');
+}
+
+/* ======================================================================
+   แผงซ้าย: รหัสที่ยังไม่ลงตำแหน่ง / ผลค้นหา
+   ====================================================================== */
+let fStock = 'all';
+function partCard(p, act, extra) {
+  const s = status(p);
+  return `<div class="it sel" data-act="${act}" ${extra}>${p.img ? `<img src="${esc(p.img)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}
+  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)} · จำนวน ${p.qty}</span></div></div>`;
+}
+function renderLeft() {
+  const q = qv(), placed = placedKeys(); let h = '';
+  if (q) {
+    const found = []; for (const l of locs()) if (l.codes.some(matchQ)) found.push(l);
+    h += `<h4>ลงตำแหน่งแล้ว (${found.length} ที่ตรง)</h4>` + found.slice(0, 40).map(l => `<div class="it sel" data-act="fly" data-r="${l.r}" data-t="${l.t}" data-slot="${l.slot || ''}"><div class="m"><b>${esc(locLabel(l))}</b><br><span class="mut">${esc(l.codes.filter(matchQ).join(', '))}</span></div></div>`).join('') + (found.length ? '' : '<div class="mut">ไม่มี</div>') + '<hr>';
+  }
+  let un = parts.filter(p => !placed.has((p.sku || p.spn).toLowerCase()));
+  const total = un.length;
+  if (fStock === 'in') un = un.filter(p => p.qty > 0); else if (fStock === 'out') un = un.filter(p => p.qty <= 0);
+  if (q) un = un.filter(p => p._h.includes(q));
+  h += `<h4>ยังไม่ลงตำแหน่ง (${total})</h4>
+   <select id="fs"><option value="all"${fStock === 'all' ? ' selected' : ''}>แสดงทุกรหัส</option><option value="in"${fStock === 'in' ? ' selected' : ''}>เฉพาะที่มีของ</option><option value="out"${fStock === 'out' ? ' selected' : ''}>เฉพาะที่หมด</option></select>
+   <div class="mut" style="margin:4px 0 8px">คลิกกล่องในผังก่อน แล้วคลิกรหัสที่นี่เพื่อวางลงกล่องนั้น</div>`;
+  h += un.slice(0, 120).map(p => partCard(p, 'assign', `data-k="${esc(p.sku || p.spn)}"`)).join('');
+  if (un.length > 120) h += `<div class="mut">… อีก ${un.length - 120} รายการ พิมพ์ค้นหาเพื่อกรอง</div>`;
+  if (!parts.length) h += '<div class="mut">ยังไม่มีข้อมูลสินค้า กด ⋯ เพิ่มเติม → รีเฟรชข้อมูล (ต้องล็อกอิน hedongtech.com)</div>';
+  $('#left').innerHTML = h;
+}
+
+/* ======================================================================
+   แผงขวา: รายละเอียดตำแหน่งที่เลือก
+   ====================================================================== */
+function itemCard(code) {
+  const p = findPart(code), c = esc(p ? (p.sku || p.spn) : code);
+  const acts = `<div class="acts"><button data-act="mv" data-code="${c}" title="ย้ายไปตำแหน่งอื่น">⇄</button><button class="dng" data-act="rm" data-code="${c}" title="เอาออกจากตำแหน่งนี้">✕</button></div>`;
+  if (!p) return `<div class="it"><div class="ph"></div><div class="m"><b>${esc(code)}</b> <span class="chip" style="background:#777">ไม่พบข้อมูล</span></div>${acts}</div>`;
+  const s = status(p), mm = (p.min != null || p.max != null) ? `<br><span class="mut">Min ${p.min == null ? '-' : p.min} / Max ${p.max == null ? '-' : p.max}</span>` : '';
+  return `<div class="it">${p.img ? `<img src="${esc(p.img)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}
+  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)}</span><br>จำนวน <b>${p.qty}</b> ชิ้น${mm}</div>${acts}</div>`;
+}
+function moveBanner() {
+  return `<div class="banner">กำลังย้าย <b>${esc(moveSrc.code)}</b><br>คลิกกล่องปลายทางในผัง (หรือกดปุ่ม ST ในแผงแล็คเพื่อวางบนพื้นชั้น) <div class="row"><button data-act="cancelmove">ยกเลิกการย้าย</button></div></div>`;
+}
+function renderDetail() {
+  const el = $('#right'); let h = '<div class="mobonly" style="margin-bottom:6px"><button data-cact="hidepanel">▼ ซ่อนแผง</button></div>' + (moveSrc ? moveBanner() : '');
+  if (!sel || !state.racks[sel.r]) {
+    h += '<h4>เริ่มใช้งาน</h4><div class="mut" style="line-height:1.7;font-size:13px">1) คลิกกล่อง (หรือกดปุ่ม FL.. เพื่อไปที่แล็ค)<br>2) พิมพ์ SKU/SAP ในช่องที่ขึ้นมา หรือคลิกรหัสจากแผงซ้าย<br>3) ดูจำนวน/รูป/สถานะได้ทันที<br><br>ซ้ายลาก = หมุน · ขวาลาก = เลื่อน · ล้อ = ซูม<br>ST01 = ชั้นบนสุด · ตำแหน่ง 1 = ซ้ายสุด</div><div class="row"><button data-act="help">? ดูวิธีใช้เต็ม</button></div>';
+  } else if (sel.t === 0) h += rackPanel(sel.r);
+  else h += locPanel();
+  el.innerHTML = h;
+}
+function locPanel() {
+  const { r, t, slot } = sel, T = getT(r, t), isBin = !!slot;
+  const exists = isBin ? !!T.bins[slot] : true, codes = isBin ? (T.bins[slot] || []) : T.open;
+  let h = `<h4>${esc(locLabel(sel))}</h4>`;
+  if (isBin && !exists) {
+    h += `<div class="mut">ช่องนี้ยังไม่มีกล่อง</div><div class="row"><button class="pri" data-act="addbin">+ เพิ่มกล่องที่ช่องนี้</button><button data-act="selshelf">เลือกพื้นชั้นแทน</button></div>`;
+  } else {
+    if (!isBin) h += '<div class="mut">ของที่วางบนพื้นชั้นโดยไม่มีกล่อง ใส่ได้หลายรหัส</div>';
+    h += `<label class="f">เพิ่มรหัส (พิมพ์ SKU / SAP / ชื่อ แล้วกด Enter หรือเลือกจากรายการ)</label><input id="codeIn" type="text" autocomplete="off" placeholder="เช่น TL-20-160"><div id="sug"></div><div class="row"><button class="pri" data-act="addcodes">เพิ่มรหัส</button></div>`;
+    h += codes.length ? codes.map(itemCard).join('') : '<div class="mut">ยังไม่มีรหัสในตำแหน่งนี้</div>';
+    if (isBin) h += `<div class="row"><button class="dng" data-act="rmbin">🗑 ลบกล่องใบนี้</button><button class="dng" data-act="rmstack">🗑 ลบทั้งตำแหน่ง ${slot.slice(2)} (4 ใบ บน/ล่าง หน้า/หลัง)</button><button data-act="selshelf">เลือกพื้นชั้น</button></div>`;
+  }
+  return h + tierSection(r, t) + rackSection(r);
+}
+function tierGrid(r, t) {   /* ผังชั้นแบบกดเลือก: เห็นทั้ง 28 ช่อง กดเลือกกล่องที่ถูกบังด้านหลังได้ */
+  const T = getT(r, t); let h = '<div class="mut">แผนผังชั้น (กดช่องเพื่อเลือก · ซ้าย = ตำแหน่ง 1)</div><div class="tg">';
+  for (const g of GROUPS) {
+    h += `<div class="tgl">${GNAME[g]}</div>`;
+    for (let n = 1; n <= N; n++) {
+      const k = g + n, c = T.bins[k], on = sel && sel.slot === k;
+      if (!c) { h += `<button class="tc no${on ? ' on' : ''}" data-act="pickslot" data-slot="${k}" title="ไม่มีกล่อง (กดเพื่อเลือก/เพิ่ม)">+</button>`; continue; }
+      const col = c.length ? hex(STAT[agg(c)].c) : '#1f55e0';
+      h += `<button class="tc${on ? ' on' : ''}" style="background:${col}" data-act="pickslot" data-slot="${k}" title="${esc(c.join(', '))}">${c.length || ''}</button>`;
+    }
+  }
+  return h + '</div>';
+}
+function tierSection(r, t) {
+  const T = getT(r, t), cnt = g => Object.keys(T.bins).filter(k => k.startsWith(g)).length, total = Object.keys(T.bins).length;
+  const rowBtn = g => { const n = cnt(g); return `<button class="${n === N ? 'pri' : ''}" data-act="togglerow" data-row="${g}">${GNAME[g]} ${n === N ? '✓ ครบ ' + N : n + '/' + N}</button>`; };
+  return `<hr><h4>ชั้น ST${pad2(t)} · มีกล่อง ${total}/${GROUPS.length * N}</h4>
+  ${tierGrid(r, t)}
+  <div class="mut" style="margin-top:8px">เพิ่ม/ลบทั้งแถว (ครบแล้วกด = ลบ):</div>
+  <div class="row">${GROUPS.map(rowBtn).join('')}</div>
+  <div class="mut">เพิ่ม/ลบเป็นช่วงตำแหน่ง (1 = ซ้ายสุด):</div>
+  <div class="row"><select id="rgRow" style="width:auto"><option value="UB,UF,LB,LF">ทั้ง 4 แถว</option><option value="LF,LB">ระดับล่าง (หน้า+หลัง)</option><option value="UF,UB">ระดับบน (หน้า+หลัง)</option><option value="LF,UF">แถวหน้า (บน+ล่าง)</option><option value="LB,UB">แถวหลัง (บน+ล่าง)</option>${GROUPS.map(g => `<option value="${g}">${GNAME[g]}</option>`).join('')}</select>จาก<input id="rgA" type="number" min="1" max="${N}" value="1">ถึง<input id="rgB" type="number" min="1" max="${N}" value="${N}"></div>
+  <div class="row"><button data-act="rangeadd">+ เพิ่ม</button><button class="dng" data-act="rangedel">🗑 ลบ</button></div>
+  <div class="mut">ตั้งทั้งชั้น:</div>
+  <div class="row"><button data-act="tierpreset" data-p="full">เต็ม 28</button><button data-act="tierpreset" data-p="low14">ระดับล่าง 14</button><button data-act="tierpreset" data-p="low7">ล่าง-หน้า 7</button><button class="dng" data-act="tierpreset" data-p="none">🗑 ลบกล่องทั้งชั้น</button></div>`;
+}
+function rackSection(r) {
+  return `<hr><h4>แล็ค FL${r}</h4><div class="row"><button class="pri" data-act="racksel">✥ ตำแหน่ง / หมุนแล็คนี้</button></div>
+  <div class="mut">ตั้งกล่องทุกชั้นของแล็ค:</div><div class="row"><button data-act="rackpreset" data-p="full">เต็ม 28/ชั้น</button><button data-act="rackpreset" data-p="low14">ระดับล่าง 14</button><button data-act="rackpreset" data-p="low7">ล่าง-หน้า 7</button><button class="dng" data-act="rackpreset" data-p="none">🗑 ลบกล่องทุกชั้น</button></div>
+  <div class="row"><button class="dng" data-act="delrack">ลบแล็คนี้</button></div>`;
+}
+function rackPanel(r) {
+  const R = state.racks[r], st = state.snap; let tb = '';
+  for (let t = 1; t <= R.tiers; t++) tb += `<button data-act="selshelfn" data-t="${t}">ST${pad2(t)}</button>`;
+  return `<h4>แล็ค FL${r} · ตำแหน่งและการหมุน</h4>
+  <div class="mut">มองจากด้านบน: X = ซ้าย→ขวา, Y = ใกล้→ไกล (หน่วย ซม. ล็อกตามบล็อก ${st} ซม.) ลูกศรเหลืองที่พื้น = ด้านหน้าแล็ค (ฝั่งทางเดิน)</div>
+  <div class="row"><div style="flex:1"><label class="f">X (ซม.)</label><input id="rX" type="number" step="${st}" value="${R.x}"></div><div style="flex:1"><label class="f">Y (ซม.)</label><input id="rY" type="number" step="${st}" value="${R.y}"></div></div>
+  <div class="pad"><span></span><button data-act="nudge" data-dx="0" data-dy="1" title="ไกลออกไป">▲</button><span></span><button data-act="nudge" data-dx="-1" data-dy="0" title="ซ้าย">◀</button><span style="text-align:center;align-self:center" class="mut">${st}</span><button data-act="nudge" data-dx="1" data-dy="0" title="ขวา">▶</button><span></span><button data-act="nudge" data-dx="0" data-dy="-1" title="ใกล้เข้ามา">▼</button><span></span></div>
+  <div class="mut">ขยับทีละ ${st} ซม. · ในโหมดจัดวางลากแล็คบนพื้นได้เลย</div>
+  <label class="f">หมุน (ปัจจุบัน ${R.rot || 0}°)</label><div class="row"><button data-act="rot" data-d="-90">↺ ซ้าย 90°</button><button data-act="rot" data-d="90">↻ ขวา 90°</button><button data-act="rot" data-d="180">180°</button></div>
+  <div class="row"><button class="${layoutMode ? 'pri' : ''}" data-act="togglelayout">${layoutMode ? '✓ กำลังอยู่ในโหมดจัดวาง (กดเพื่อปิด)' : '✥ เปิดโหมดจัดวาง (ลากย้ายในผัง)'}</button></div>
+  <hr><h4>เลือกชั้น</h4><div class="row">${tb}</div>
+  <hr><div class="mut">ตั้งกล่องทุกชั้นของแล็คนี้:</div><div class="row"><button data-act="rackpreset" data-p="full">เต็ม 28/ชั้น</button><button data-act="rackpreset" data-p="low14">ระดับล่าง 14</button><button data-act="rackpreset" data-p="low7">ล่าง-หน้า 7</button><button class="dng" data-act="rackpreset" data-p="none">🗑 ลบกล่องทุกชั้น</button></div>
+  <div class="row"><button class="dng" data-act="delrack">ลบแล็คนี้</button></div>`;
+}
+function renderBar() {
+  const rs = rackIdx(); $('#empty').classList.toggle('on', !rs.length);
+  $('#rackbar').innerHTML = rs.length ? '<button data-act="fit">⌂ ดูทั้งหมด</button>' + rs.map(r => `<button data-act="rackjump" data-r="${r}">FL${r}</button>`).join('') : '';
+}
+function alertsList() {
+  const out = [];
+  for (const l of locs()) for (const c of l.codes) { const p = findPart(c); if (!p) continue; const s = status(p); if (s === 'out' || s === 'low') out.push({ l, c, p, s }); }
+  return out.sort((a, b) => RANK[b.s] - RANK[a.s]);
+}
+function updateAlertBtn() {
+  const n = parts.length ? alertsList().length : 0, b = $('#bAlert'); b.innerHTML = '⚠<span class="tx"> แจ้งเตือน</span>' + (n ? ' ' + n : ''); b.classList.toggle('warn', n > 0);
+}
+function updateLockBtn() { const on = state.lockShelf !== false, b = $('#bLock'); b.classList.toggle('on', on); b.innerHTML = on ? '🔒<span class="tx"> ชั้นถูกล็อก</span>' : '🔓<span class="tx"> ปลดล็อกชั้น</span>'; }
+function renderAll() {
+  renderBar(); renderLeft(); renderDetail(); updateAlertBtn();
+  if (parts.length) setStatus('ข้อมูล ' + parts.length + ' รหัส · ลงตำแหน่งแล้ว ' + placedKeys().size);
+}
+
+/* ======================================================================
+   หน้าต่างต่างๆ
+   ====================================================================== */
+function showHelp() {
+  modal(`<h3>วิธีใช้แผนที่คลัง 3D</h3>
+  <ol>
+   <li><b>สร้างแล็ค</b> กด <code>+ สร้างแล็ค</code> ใส่เลขแล็ค เช่น <code>1-10</code> (= FL01–FL10) เลือกจำนวนชั้นและแบบกล่อง</li>
+   <li><b>คลิกกล่อง</b> ในผัง 3D (กรอบสีชมพู = ช่องที่เลือก) หรือกดปุ่ม FL.. เพื่อไปที่แล็ค แล้วเลือกชั้น ST..</li>
+   <li><b>ใส่รหัส</b> พิมพ์ SKU/SAP ในช่องขวามือ (มีรายการแนะนำพร้อมรูป) หรือคลิกรหัสจากแผงซ้าย กล่องหนึ่งใส่ได้หลายรหัส</li>
+   <li>ระบบดึง <b>รูป ชื่อ จำนวน</b> จาก hedongtech.com ให้เอง ไม่ต้องกรอกจำนวน</li>
+  </ol>
+  <b>โครงสร้างชั้น</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">1 ชั้น (ST) = 7 ตำแหน่ง × 4 = 28 ใบ · ระดับล่าง 7 ใบ(หน้า) + 7 ใบ(หลัง) และระดับบนซ้อนอยู่เหนือ 7 + 7 (7 ซ้อน 7) · ชื่อ LF=ล่าง-หน้า LB=ล่าง-หลัง UF=บน-หน้า UB=บน-หลัง ตามด้วยเลขตำแหน่ง 1–7 (1 = ซ้ายสุดเมื่อยืนหน้าแล็ค) เช่น LF3 · กล่องที่ถูกบังด้านหลังให้กดเลือกจากแผนผังชั้นในแผงขวา · ชั้นที่ไม่มีกล่องวางของบนพื้นชั้นได้หลายรหัส</div>
+  <b>ลบ/เพิ่มกล่อง</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ทีละใบ: คลิกกล่อง → 🗑 ลบกล่องใบนี้ · ทั้งช่อง (ล่าง+บนซ้อนกัน): 🗑 ลบทั้งช่อง · ทั้งแถว: ปุ่ม แถวล่าง/แถวบน ที่แผงชั้น · เป็นช่วง: เลือกแถว + ตำแหน่งจาก-ถึง แล้วกด ลบ/เพิ่ม · ทั้งชั้น: 🗑 ลบกล่องทั้งชั้น · ถ้ากล่องมีรหัสอยู่ ระบบถามยืนยัน และรหัสกลับไปอยู่ในรายการ "ยังไม่ลงตำแหน่ง"</div>
+  <b>ย้ายรหัส</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">กดปุ่ม ⇄ ข้างรหัสที่อยากย้าย แล้วคลิกกล่องปลายทาง (Esc = ยกเลิก)</div>
+  <b>🔒 ล็อกชั้น</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">เปิดไว้เป็นค่าเริ่มต้น: คลิก/ชี้ได้เฉพาะกล่อง ไม่เผลอไปโดนแผ่นชั้นหรือป้าย ST · จะเลือกชั้นให้กดปุ่ม ST01.. ในแผงแล็ค หรือปลดล็อกชั่วคราว</div>
+  <b>✥ จัดวางแล็คในห้อง</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ลากแล็คบนพื้น (ล็อกตามบล็อก 10/25/50/120 ซม.) · กด R หรือปุ่ม ↻ หมุนทีละ 90° · ลูกศรคีย์บอร์ดขยับทีละบล็อก · หรือพิมพ์ X/Y · ชนกันจะย้ายไม่ได้ · ลูกศรเหลืองที่พื้น = ด้านหน้าแล็ค</div>
+  <b>สีและแจ้งเตือน</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">แดง + ⚠ = หมด · ส้ม = ต่ำกว่า Min · ม่วง = เกิน Max · เขียว = ปกติ · ฟ้า = มีของ (ไม่มี Min/Max) · เทา = รหัสไม่พบในระบบ · กล่องหลายรหัสแสดงสีของรหัสที่แย่ที่สุด · ปุ่ม ⚠ แจ้งเตือน = รายการที่หมด/ต่ำกว่า Min ทั้งหมดในผัง</div>
+  <b>ใส่ข้อมูลทีละมากๆ / สำรอง</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">📥 นำเข้าตาราง (วางจาก Excel หรือเลือกไฟล์ CSV) · ⋯ เพิ่มเติม → ส่งออก CSV / บันทึกสำรองผัง (JSON) / นำเข้าไฟล์สำรอง · ผังเก็บในเบราว์เซอร์เครื่องนี้ ควรบันทึกสำรองเป็นระยะ</div>
+  <div class="row"><button class="pri" data-act="closemodal">เข้าใจแล้ว</button></div>`);
+}
+function showNewRack() {
+  const next = rackIdx().length ? pad2(Math.max(...rackIdx().map(Number)) + 1) : '01';
+  modal(`<h3>สร้างแล็ค</h3>
+  <label class="f">เลขแล็ค (สร้างหลายแล็คพร้อมกันได้ เช่น <code>1-10</code> หรือ <code>1,2,6,9</code>)</label><input id="wR" type="text" value="${next}">
+  <label class="f">จำนวนชั้นต่อแล็ค</label><input id="wT" type="number" min="1" max="${MAXT}" value="5">
+  <label class="f">กล่องในแต่ละชั้น</label><select id="wM"><option value="full">เต็ม 28 ใบ (7 ตำแหน่ง × บน/ล่าง × หน้า/หลัง)</option><option value="low14">ระดับล่าง 14 ใบ (หน้า+หลัง)</option><option value="low7">ล่าง-หน้า 7 ใบ</option><option value="none">ไม่ใช้กล่อง (วางบนพื้นชั้น)</option></select>
+  <label class="f">วางแล็คเรียงแถวละกี่แล็ค (ภายหลังย้าย/หมุนได้)</label><input id="wP" type="number" min="1" max="20" value="${state.perRow || 3}">
+  <div class="mut" style="margin-top:6px">ภายหลังปรับเป็นรายชั้น รายแถว หรือรายใบได้</div>
+  <div class="row" style="margin-top:14px"><button class="pri big" data-act="mkrack">สร้าง</button><button class="big" data-act="closemodal">ยกเลิก</button></div>`);
+  setTimeout(() => { const e = $('#wR'); if (e) { e.focus(); e.select(); } }, 30);
+}
+function parseRange(s) {
+  const out = [];
+  for (const part of String(s).toUpperCase().replace(/FL/g, '').split(/[,\s;]+/).filter(Boolean)) {
+    const m = /^(\d+)-(\d+)$/.exec(part);
+    if (m) { let a = +m[1], b = +m[2]; if (a > b) [a, b] = [b, a]; for (let i = a; i <= b && out.length < 80; i++) out.push(pad2(i)); }
+    else if (/^\d+$/.test(part)) out.push(pad2(+part));
+  }
+  return [...new Set(out)];
+}
+function doMkRack() {
+  const rs = parseRange($('#wR').value); if (!rs.length) { toast('ใส่เลขแล็คไม่ถูกต้อง เช่น 1-10'); return; }
+  const t = Math.min(MAXT, Math.max(1, parseInt($('#wT').value, 10) || 5)), m = $('#wM').value; let n = 0; const skip = [];
+  state.perRow = Math.min(20, Math.max(1, parseInt($('#wP').value, 10) || 3));
+  rs.forEach(r => { if (state.racks[r]) skip.push(r); else { newRack(r, t, m); n++; } });
+  closeModal(); commit(); fitAll();
+  toast('สร้าง ' + n + ' แล็ค' + (skip.length ? ' · ข้าม (มีอยู่แล้ว): FL' + skip.join(', FL') : ''));
+}
+function showImport() {
+  modal(`<h3>นำเข้าจากตาราง</h3>
+  <div class="mut" style="font-size:13px">วางข้อมูลจาก Excel (คัดลอกแล้ววางได้เลย) หรือเลือกไฟล์ CSV · 1 บรรทัด = 1 ตำแหน่ง รูปแบบ:<br><code>แล็ค · ชั้น · กล่อง · รหัส</code><br>
+  กล่อง = <code>LF1</code>–<code>LF7</code> (ล่าง-หน้า) · <code>LB</code> (ล่าง-หลัง) · <code>UF</code> (บน-หน้า) · <code>UB</code> (บน-หลัง) · <code>-</code> = พื้นชั้น (ไม่มีกล่อง)<br>
+  หลายรหัสในกล่องเดียว: เขียนหลายบรรทัด หรือคั่นรหัสด้วยเว้นวรรคในช่องรหัส · คอลัมน์ที่ 5 เป็นต้นไปจะถูกข้าม (ใช้เป็นหมายเหตุได้) · แล็ค/ชั้น/กล่องที่ยังไม่มีจะถูกสร้างให้เอง</div>
+  <textarea id="tbl" rows="9" style="margin-top:8px" placeholder="06&#9;3&#9;LF1&#9;TL-20-160&#10;06&#9;3&#9;UB7&#9;TL-20-161 TL-20-162&#10;06&#9;4&#9;-&#9;TL-01-014"></textarea>
+  <div class="row"><input id="tblFile" type="file" accept=".csv,.txt,.tsv" style="width:auto"></div>
+  <div class="row" style="margin-top:10px"><button class="pri big" data-act="doimport">นำเข้า</button><button data-act="example">ใส่ตัวอย่าง</button><button class="big" data-act="closemodal">ยกเลิก</button></div>`);
+}
+function showImportReport(rep) {
+  const bad = [...rep.bad];
+  modal(`<h3>ผลการนำเข้า</h3>
+  <div>อ่านได้ ${rep.rows} แถว · สำเร็จ <b>${rep.ok}</b> แถว · เพิ่มรหัส <b>${rep.added}</b>${rep.dup ? ' · ซ้ำ ' + rep.dup : ''}${rep.racksNew.length ? '<br>สร้างแล็คใหม่: FL' + rep.racksNew.join(', FL') : ''}</div>
+  ${bad.length ? `<div style="margin-top:8px"><b>ไม่พบรหัสในระบบ ${bad.length} รหัส</b> (ไม่ได้ลงผัง)<pre>${esc(bad.join('\n'))}</pre></div>` : ''}
+  ${rep.errs.length ? `<div style="margin-top:8px"><b>แถวที่รูปแบบไม่ถูกต้อง ${rep.errs.length} แถว</b> (ถูกข้าม)<pre>${esc(rep.errs.join('\n'))}</pre></div>` : ''}
+  <div class="row"><button class="pri" data-act="closemodal">ปิด</button></div>`);
+}
+function showAlerts() {
+  const a = alertsList();
+  modal(`<h3>แจ้งเตือน: หมด / ต่ำกว่า Min (${a.length})</h3>` + (a.length ? a.slice(0, 200).map(x => `<div class="it sel" data-act="alertfly" data-r="${x.l.r}" data-t="${x.l.t}" data-slot="${x.l.slot || ''}">${x.p.img ? `<img src="${esc(x.p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(x.p.sku || x.p.spn)}</b> <span class="chip" style="background:${hex(STAT[x.s].c)}">${STAT[x.s].t}</span><br>${esc(x.p.name)}<br><span class="mut">${esc(locLabel(x.l))} · จำนวน ${x.p.qty}${x.p.min != null ? ' / Min ' + x.p.min : ''}</span></div></div>`).join('') : '<div class="mut">ไม่มีรายการที่หมดหรือต่ำกว่า Min ในผัง 👍</div>') + '<div class="row"><button class="pri" data-act="closemodal">ปิด</button></div>');
+}
+function diagText() {
+  const f = parts[0], lines = [];
+  lines.push('endpoint: /api/v1/parts', 'จำนวนรหัสทั้งหมด: ' + parts.length, 'มีจำนวน > 0: ' + parts.filter(p => p.qty > 0).length, 'มี Min: ' + parts.filter(p => p.min != null).length + ' / มี Max: ' + parts.filter(p => p.max != null).length, 'มีรูป: ' + parts.filter(p => p.img).length, '');
+  if (f) lines.push('ฟิลด์ที่ใช้ (รายการแรก):', ' จำนวน ← ' + (f._src.qty || 'ไม่พบ'), ' Min ← ' + (f._src.min || 'ไม่พบ'), ' Max ← ' + (f._src.max || 'ไม่พบ'), ' รูป ← ' + (f._src.img || 'ไม่พบ'), '');
+  const ks = rawFirst ? flat(rawFirst) : {};
+  lines.push('ข้อมูลดิบรายการแรก (ฟิลด์ทั้งหมด):'); Object.keys(ks).slice(0, 80).forEach(k => lines.push(' ' + k + ' = ' + String(ks[k]).slice(0, 70)));
+  return lines.join('\n');
+}
+function showDiag() { modal(`<h3>ตรวจข้อมูลที่ดึงมา</h3><div class="mut">ถ้าจำนวน รูป หรือ Min/Max ไม่ตรง ให้กดคัดลอกแล้วส่งให้ผู้พัฒนาปรับ</div><div class="row"><button class="pri" data-act="copydiag">คัดลอก</button><button data-act="closemodal">ปิด</button></div><pre>${esc(diagText())}</pre>`); }
+function download(name, text, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; root.appendChild(a); a.click(); a.remove(); }
+function exportCsv() {
+  const rows = [['แล็ค', 'ชั้น', 'กล่อง', 'รหัส', 'ชื่อ', 'SAP', 'จำนวน']];
+  for (const l of locs()) for (const c of l.codes) { const p = findPart(c); rows.push([l.r, l.t, l.slot || '-', c, p ? p.name : '', p ? p.spn : '', p ? p.qty : '']); }
+  download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.csv', '\ufeff' + rows.map(r => r.map(x => '"' + String(x).replace(/"/g, '""') + '"').join(',')).join('\r\n'), 'text/csv');
+}
+
+/* ======================================================================
+   เหตุการณ์
+   ====================================================================== */
+function setLayout(on) {
+  layoutMode = on; $('#layoutbar').classList.toggle('on', on); $('#bLayout').classList.toggle('on', on); $('#cv').classList.toggle('mv', on);
+  $('#snapSel').value = String(state.snap); $('#perRow').value = state.perRow; $('#tip').style.display = 'none';
+  if (on && rackIdx().length) toast('ลากแล็คบนพื้นเพื่อย้าย · กด R เพื่อหมุน');
+  renderDetail();
+}
+root.addEventListener('error', e => { if (e.target && e.target.tagName === 'IMG') e.target.style.visibility = 'hidden'; }, true);
+root.addEventListener('change', e => {
+  const id = e.target.id;
+  if (id === 'fs') { fStock = e.target.value; renderLeft(); }
+  else if ((id === 'rX' || id === 'rY') && sel && state.racks[sel.r]) { const R = state.racks[sel.r]; moveRack(sel.r, id === 'rX' ? +e.target.value : R.x, id === 'rY' ? +e.target.value : R.y, R.rot || 0); }
+  else if (id === 'snapSel') { state.snap = +e.target.value; save(); if (glReady) makeGrid(); renderDetail(); toast('บล็อก ' + state.snap + ' ซม.'); }
+  else if (id === 'perRow') { state.perRow = Math.min(20, Math.max(1, parseInt(e.target.value, 10) || 3)); save(); }
+  else if (id === 'tblFile') { const f = e.target.files[0]; if (!f) return; const fr = new FileReader(); fr.onload = () => { $('#tbl').value = fr.result; toast('โหลดไฟล์แล้ว กด นำเข้า'); }; fr.readAsText(f, 'UTF-8'); }
+  else if (id === 'fImp') {
+    const f = e.target.files[0]; if (!f) return; const fr = new FileReader();
+    fr.onload = () => { try { const j = JSON.parse(fr.result); if (!j.racks) throw 0; if (!confirm('แทนที่ผังปัจจบันด้วยไฟล์สำรองนี้?')) return; state = migrate(j); sel = null; ensurePos(); save(); build(); fitAll(); renderAll(); updateLockBtn(); toast('นำเข้าไฟล์สำรองแล้ว'); } catch (x) { toast('ไฟล์สำรองไม่ถูกต้อง'); } e.target.value = ''; };
+    fr.readAsText(f);
+  }
+});
+root.addEventListener('input', e => {
+  if (e.target.id !== 'codeIn') return;
+  const tok = e.target.value.trim().split(/[\s,;]+/).pop(), sg = suggest(tok);
+  $('#sug').innerHTML = sg.map(p => `<div class="it sel" data-act="addone" data-k="${esc(p.sku || p.spn)}" style="padding:5px">${p.img ? `<img src="${esc(p.img)}" style="width:34px;height:34px" referrerpolicy="no-referrer">` : '<div class="ph" style="width:34px;height:34px"></div>'}<div class="m"><b>${esc(p.sku || p.spn)}</b> · ${p.qty}<br><span class="mut">${esc(p.name).slice(0, 44)}</span></div></div>`).join('');
+});
+root.addEventListener('keydown', e => {
+  const tag = e.target.tagName;
+  if (e.key === 'Escape') {
+    if ($('#md').classList.contains('on')) closeModal();
+    else if ($('#menu').classList.contains('on')) $('#menu').classList.remove('on');
+    else if (moveSrc) { moveSrc = null; renderDetail(); }
+    else closeOv();
+    return;
+  }
+  if (layoutMode && sel && sel.t === 0 && state.racks[sel.r] && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+    const R = state.racks[sel.r], k = e.key;
+    if (k === 'r' || k === 'R') { e.preventDefault(); moveRack(sel.r, R.x, R.y, (R.rot || 0) + (e.shiftKey ? -90 : 90)); return; }
+    const mv = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[k];
+    if (mv) { e.preventDefault(); moveRack(sel.r, R.x + mv[0] * state.snap, R.y + mv[1] * state.snap, R.rot || 0); return; }
+  }
+  if (e.target.id === 'codeIn' && e.key === 'Enter') { e.preventDefault(); const v = e.target.value; if (v.trim() && sel) addCodes(sel, v); }
+  if (e.target.id === 'wR' && e.key === 'Enter') { e.preventDefault(); doMkRack(); }
+});
+root.addEventListener('click', e => {
+  if (!e.target.closest('#menu') && e.target.id !== 'bMenu') $('#menu').classList.remove('on');
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const a = b.dataset.act, d = b.dataset;
+  switch (a) {
+    case 'help': showHelp(); return;
+    case 'closemodal': closeModal(); return;
+    case 'newrack': showNewRack(); return;
+    case 'mkrack': doMkRack(); return;
+    case 'example': $('#tbl').value = '06\t3\tLF1\tTL-20-160\n06\t3\tUB7\tTL-20-161 TL-20-162\n06\t4\t-\tTL-01-014'; return;
+    case 'doimport': { const t = $('#tbl').value; if (!t.trim()) { toast('ยังไม่มีข้อมูล วางจาก Excel หรือเลือกไฟล์'); return; } showImportReport(importTable(t)); return; }
+    case 'load': $('#menu').classList.remove('on'); refresh(); return;
+    case 'expcsv': $('#menu').classList.remove('on'); exportCsv(); return;
+    case 'expjson': $('#menu').classList.remove('on'); download('warehouse-layout-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(state, null, 1), 'application/json'); return;
+    case 'impjson': $('#menu').classList.remove('on'); $('#fImp').click(); return;
+    case 'diag': $('#menu').classList.remove('on'); showDiag(); return;
+    case 'copydiag': navigator.clipboard.writeText(diagText()).then(() => toast('คัดลอกแล้ว')); return;
+    case 'fit': fitAll(); return;
+    case 'rackjump': select({ r: d.r, t: 0, slot: null }, true); return;
+    case 'fly': select({ r: d.r, t: +d.t, slot: d.slot || null }, true); return;
+    case 'alertfly': closeModal(); select({ r: d.r, t: +d.t, slot: d.slot || null }, true); return;
+    case 'togglelayout': setLayout(!layoutMode); return;
+    case 'layoutdone': setLayout(false); return;
+    case 'cancelmove': moveSrc = null; renderDetail(); return;
+    case 'autolayout': {
+      if (!confirm('จัดเรียงแล็คทั้งหมดใหม่เป็นแถวละ ' + state.perRow + ' แล็ค (ตำแหน่งและการหมุนที่ตั้งไว้จะถูกรีเซ็ต) ต้องการต่อไหม?')) return;
+      const pr = Math.max(1, state.perRow || 3); rackIdx().forEach((r, i) => { const R = state.racks[r]; R.x = snapV((i % pr) * gapX()); R.y = snapV(Math.floor(i / pr) * gapY()); R.rot = 0; });
+      commit(); fitAll(); return;
+    }
+    case 'assign': if (!sel || sel.t === 0) { toast('คลิกกล่องในผังก่อน แล้วค่อยเลือกรหัส'); return; } if (sel.slot && !getT(sel.r, sel.t).bins[sel.slot]) { toast('ช่องนี้ยังไม่มีกล่อง'); return; } addCodes(sel, d.k); return;
+    case 'addone': if (sel) addCodes(sel, d.k); return;
+  }
+  if (!sel || !state.racks[sel.r]) return;
+  const R = state.racks[sel.r];
+  switch (a) {
+    case 'racksel': select({ r: sel.r, t: 0, slot: null }, true); break;
+    case 'selshelfn': select({ r: sel.r, t: +d.t, slot: null }, true); break;
+    case 'selshelf': select({ r: sel.r, t: sel.t, slot: null }); break;
+    case 'pickslot': select({ r: sel.r, t: sel.t, slot: d.slot }); break;
+    case 'nudge': moveRack(sel.r, R.x + (+d.dx) * state.snap, R.y + (+d.dy) * state.snap, R.rot || 0); break;
+    case 'rot': moveRack(sel.r, R.x, R.y, (R.rot || 0) + (+d.d)); break;
+    case 'addcodes': { const v = $('#codeIn').value; if (v.trim()) addCodes(sel, v); break; }
+    case 'rm': removeCode(sel, d.code); break;
+    case 'mv': moveSrc = { code: d.code, r: sel.r, t: sel.t, slot: sel.slot }; renderDetail(); toast('คลิกกล่องปลายทางในผัง (Esc = ยกเลิก)'); break;
+    case 'addbin': addKeys(sel.r, sel.t, [sel.slot]); break;
+    case 'rmbin': delKeys(sel.r, sel.t, [sel.slot], 'กล่องใบนี้'); break;
+    case 'rmstack': removeStack(sel.r, sel.t, sel.slot.slice(2)); break;
+    case 'togglerow': toggleRow(sel.r, sel.t, d.row); break;
+    case 'rangeadd': editRange(sel.r, sel.t, $('#rgRow').value, $('#rgA').value, $('#rgB').value, true); break;
+    case 'rangedel': editRange(sel.r, sel.t, $('#rgRow').value, $('#rgA').value, $('#rgB').value, false); break;
+    case 'tierpreset': applyPreset(sel.r, [sel.t], d.p); break;
+    case 'rackpreset': applyPreset(sel.r, tiersOf(sel.r), d.p); break;
+    case 'delrack': {
+      let n = 0; for (const l of locs()) if (l.r === sel.r) n += l.codes.length;
+      if (!confirm('ลบแล็ค FL' + sel.r + (n ? ' (มีรหัส ' + n + ' รายการ)' : '') + ' ?')) return;
+      delete state.racks[sel.r]; sel = null; commit(); fitAll(); break;
+    }
+  }
+});
+let qT; $('#q').addEventListener('input', () => { clearTimeout(qT); qT = setTimeout(() => { renderLeft(); build(); }, 160); });
+$('#bRack').onclick = showNewRack;
+$('#bTable').onclick = showImport;
+$('#bHelp').onclick = showHelp;
+$('#bAlert').onclick = showAlerts;
+$('#bLayout').onclick = () => setLayout(!layoutMode);
+$('#bLock').onclick = () => { state.lockShelf = state.lockShelf === false; save(); updateLockBtn(); build(); toast(state.lockShelf ? 'ล็อกชั้นแล้ว: คลิกได้เฉพาะกล่อง (เลือกชั้นจากปุ่ม ST ในแผงแล็ค)' : 'ปลดล็อก: คลิกแผ่นชั้นเพื่อเลือกชั้นได้'); };
+$('#bMenu').onclick = e => { e.stopPropagation(); $('#menu').classList.toggle('on'); };
+$('#bClose').onclick = () => closeOv();
+async function refresh() {
+  if (IS_WEB) {
+    if (!cloudOn()) { showCloud(); return; }
+    try { if (cloud.dirty) await cloudPushState(false); await cloudPullState(); await cloudPullParts(); } catch (e) { setStatus('☁ ' + e.message); toast('โหลดจากคลาวด์ไม่สำเร็จ: ' + e.message); }
+    renderAll(); build(); return;
+  }
+  try { await loadParts(); if (cloudOn()) cloudPushParts().then(() => toast('อัปโหลดข้อมูลสินค้าขึ้นคลาวด์แล้ว')).catch(e => toast('อัปโหลดคลาวด์ไม่สำเร็จ: ' + e.message)); } catch (e) { setStatus('โหลดไม่สำเร็จ: ' + e.message); toast('โหลดข้อมูลไม่สำเร็จ: ' + e.message); }
+  if (parts.length && !parts.some(p => p.qty > 0)) toast('ไม่พบจำนวนสต็อก > 0 เลย — กด ⋯ เพิ่มเติม → ตรวจข้อมูล แล้วส่งให้ผู้พัฒนา');
+  renderAll(); build();
+}
+function openOv() {
+  $('#ov').classList.add('on'); initGL(); ensurePos(); build(); updateLockBtn(); fitAll(); tg.copy(tgG); rad = radG;
+  renderAll(); if (!raf) frame(); if (!parts.length) refresh(); else if (cloudOn()) cloudSync();
+}
+function closeOv() { if (IS_WEB) return; if (layoutMode) setLayout(false); moveSrc = null; $('#ov').classList.remove('on'); cancelAnimationFrame(raf); raf = 0; }
+$('#fab').onclick = openOv;
+if (typeof GM_registerMenuCommand === 'function') GM_registerMenuCommand('เปิดแผนที่คลัง 3D', openOv);
+window.__hdWh3d = { openOv };
+
+
+/* ======================================================================
+   ส่วนคลาวด์ (หน้าต่างตั้งค่า) + เวอร์ชันเว็บ + จอสัมผัส
+   ====================================================================== */
+function showCloud() {
+  const on = cloudOn();
+  modal(`<h3>☁ คลาวด์กลาง (ผังเดียวกันทุกเครื่อง)</h3>
+  <div class="mut" style="font-size:13px">${on ? 'เชื่อมต่อแล้ว: <b>' + esc(cloud.email || '') + '</b>' + (cloudConflict ? ' · <span style="color:#ffb3b3">⚠ ผังบนคลาวด์ใหม่กว่า</span>' : '') : 'ยังไม่ได้เชื่อมต่อ — ตั้งค่าครั้งเดียวต่อเครื่อง (ดูวิธีสร้างคลาวด์ฟรีในไฟล์ SETUP-Cloud-TH.html)'}</div>
+  <label class="f">Project URL</label><input id="cUrl" type="text" value="${esc(cloud.url || '')}" placeholder="https://xxxxxxxx.supabase.co">
+  <label class="f">anon public key</label><input id="cKey" type="text" value="${esc(cloud.key || '')}" placeholder="eyJ...">
+  <label class="f">อีเมล (ผู้ใช้ที่สร้างไว้ใน Supabase)</label><input id="cEmail" type="text" value="${esc(cloud.email || '')}" autocomplete="username">
+  <label class="f">รหัสผ่าน</label><input id="cPw" type="password" autocomplete="current-password">
+  <div class="row" style="margin-top:12px"><button class="pri big" data-cact="connect">${on ? 'เชื่อมต่อใหม่' : 'เชื่อมต่อ'}</button><button class="big" data-act="closemodal">ปิด</button></div>
+  ${on ? `<hr><div class="row"><button data-cact="cpull">⬇ ดึงผัง+สินค้าจากคลาวด์</button><button data-cact="cpush">⬆ ทับผังบนคลาวด์ด้วยผังเครื่องนี้</button>${IS_WEB ? '' : '<button data-cact="cparts">⬆ อัปโหลดข้อมูลสินค้า</button>'}<button data-cact="clink">🔗 คัดลอกลิงก์ตั้งค่า (ไม่รวมรหัสผ่าน)</button><button class="dng" data-cact="cout">ตัดการเชื่อมต่อ</button></div>` : ''}`);
+}
+async function cloudAfterConnect() {
+  const remote = await remoteRev(), hasLocal = Object.keys(state.racks).length > 0;
+  if (remote < 0) { if (hasLocal) { await cloudPushState(true); toast('อัปโหลดผังของเครื่องนี้ขึ้นคลาวด์แล้ว'); } }
+  else if (hasLocal && !confirm('บนคลาวด์มีผังอยู่แล้ว และเครื่องนี้ก็มีผังอยู่\nตกลง = ใช้ผังจากคลาวด์ (ผังในเครื่องนี้จะถูกแทนที่)\nยกเลิก = อัปโหลดผังเครื่องนี้ไปทับบนคลาวด์')) await cloudPushState(true);
+  else await cloudPullState();
+  if (IS_WEB || !parts.length) { await cloudPullParts().catch(() => {}); } else await cloudPushParts().catch(() => {});
+  renderAll(); build();
+}
+root.addEventListener('click', async e => {
+  const b = e.target.closest('[data-cact]');
+  if (!e.target.closest('#menu') && e.target.id !== 'bMenu') $('#menu').classList.remove('on');
+  if (e.target.closest('#left [data-act]')) $('#left').classList.remove('open');
+  if (!b) return;
+  const a = b.dataset.cact; $('#menu').classList.remove('on');
+  try {
+    if (a === 'connect') {
+      cloud.url = $('#cUrl').value.trim().replace(/\/+$/, ''); cloud.key = $('#cKey').value.trim();
+      if (!/^https?:\/\//.test(cloud.url) || !cloud.key) { toast('ใส่ Project URL และ anon key ให้ครบ'); return; }
+      setStatus('☁ กำลังเชื่อมต่อ...'); await cloudLogin($('#cEmail').value.trim(), $('#cPw').value);
+      closeModal(); await cloudAfterConnect(); toast('เชื่อมต่อคลาวด์สำเร็จ');
+    } else if (a === 'cpull') { if (!cloudOn()) { showCloud(); return; } if (cloud.dirty && !confirm('ผังเครื่องนี้มีการแก้ที่ยังไม่ได้ส่งขึ้นคลาวด์ จะถูกแทนที่ ต้องการต่อไหม?')) return; await cloudPullState(); await cloudPullParts(); renderAll(); build(); toast('ดึงจากคลาวด์แล้ว'); closeModal(); }
+    else if (a === 'cpush') { if (!confirm('ทับผังบนคลาวด์ด้วยผังของเครื่องนี้?')) return; await cloudPushState(true); toast('อัปโหลดผังแล้ว'); closeModal(); }
+    else if (a === 'cparts') { if (!cloudOn()) { showCloud(); return; } if (!parts.length) await loadParts(); await cloudPushParts(); toast('อัปโหลดข้อมูลสินค้า ' + parts.length + ' รหัสแล้ว'); }
+    else if (a === 'clink') {
+      let base = IS_WEB ? location.href.split('#')[0] : (cloud.web || prompt('ใส่ลิงก์เว็บแผนที่ของคุณ (เช่น https://ชื่อ.github.io/wh/)', cloud.web || ''));
+      if (!base) return; if (!IS_WEB) { cloud.web = base; cloudSaveCfg(); }
+      const link = base + '#cfg=' + btoa(JSON.stringify({ u: cloud.url, k: cloud.key }));
+      try { await navigator.clipboard.writeText(link); toast('คัดลอกลิงก์แล้ว ส่งเข้ามือถือแล้วเปิดได้เลย (ใส่แค่อีเมล+รหัสผ่าน)'); } catch (x) { prompt('คัดลอกลิงก์นี้', link); }
+    } else if (a === 'cout') { cloud.token = cloud.refresh = null; cloud.dirty = false; cloudSaveCfg(); closeModal(); toast('ตัดการเชื่อมต่อแล้ว'); }
+    else if (a === 'timport') showImport();
+    else if (a === 'hidepanel') $('#right').classList.remove('open');
+  } catch (x) { setStatus('☁ ' + x.message); toast('ไม่สำเร็จ: ' + x.message); }
+});
+$('#bCloud').onclick = showCloud;
+$('#bList').onclick = () => { $('#left').classList.toggle('open'); $('#right').classList.remove('open'); };
+$('#bPanel').onclick = () => { $('#right').classList.toggle('open'); $('#left').classList.remove('open'); };
+document.addEventListener('visibilitychange', () => { if (!document.hidden && $('#ov').classList.contains('on')) cloudSync(); });
+if (IS_WEB) {
+  $('#fab').style.display = 'none'; $('#bClose').style.display = 'none';
+  try { const m = /[#&]cfg=([^&]+)/.exec(location.hash); if (m) { const c = JSON.parse(atob(decodeURIComponent(m[1]))); if (c.u && c.k && c.u !== cloud.url) { cloud.url = c.u; cloud.key = c.k; cloud.refresh = null; cloud.token = null; cloudSaveCfg(); } history.replaceState(null, '', location.pathname + location.search); } } catch (e) {}
+  openOv(); if (!cloudOn()) showCloud();
+}
+})();
+
+</script></body></html>
