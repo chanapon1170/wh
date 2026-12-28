@@ -24,7 +24,7 @@ if (typeof THREE === 'undefined') { console.error('[WH3D] ไม่พบ three.
      ชื่อกล่อง เช่น LF3 = ล่าง-หน้า ตำแหน่งที่ 3 (ตำแหน่ง 1 = ซ้ายสุดเมื่อยืนหันหน้าเข้าแล็ค)
    ====================================================================== */
 const KEY = 'hd_wh3d_v1', CURK = 'hd_wh3d_cur';
-const WHS = [['bkk', 'กทม.'], ['tsg', 'ทุ่งสง']], WHN = { bkk: 'คลัง กทม.', tsg: 'คลังทุ่งสง' };   /* 2 คลัง: ผังแยกกัน */
+const WHS = [['bkk', 'กทม.'], ['tsg', 'ทุ่งสง']], WHN = { bkk: 'คลัง กทม.', tsg: 'คลังทุ่งสง', all: 'ยอดรวมทุกคลัง' }, LAY = 'bkk';   /* ผังเดียว (คลัง กทม.) · ตัวสลับคลัง = เลือกว่าจะแสดง "จำนวน" ของคลังไหน */
 const EMPTYC = 0xd9e2f0;   /* สีกล่องว่าง (ไม่ซ้ำกับสีสถานะใดๆ) */
 const N = 7, W = 120, D = 50, H = 200, Y0 = 6, PITCH = W / N, MAXT = 6;
 const BW = 15.4, BD = 21, HB = 17, HF = 8, RB = 18, ZF = 12.5, ZB = -12.5;   /* ขนาดกล่อง / ระยะยกชั้นบน / ตำแหน่งลึกของแถวหน้า-หลัง */
@@ -77,14 +77,15 @@ function migrate(s) {
 function migrateStore(s) {
   if (s && !s.whs && s.racks) s = { whs: { bkk: s, tsg: { racks: {} } }, qf: {} };   /* ผังรุ่นเก่า (คลังเดียว) -> กทม. */
   s.v = 4; s.whs = s.whs || {}; s.qf = s.qf || {};
+  { const B = s.whs.bkk, T = s.whs.tsg; if (T && T.racks && Object.keys(T.racks).length && !(B && B.racks && Object.keys(B.racks).length)) { s.whs.bkk = T; s.whs.tsg = { racks: {} }; } }   /* ผังเดียวใช้ช่อง bkk */
   for (const [k] of WHS) s.whs[k] = migrate(s.whs[k] && s.whs[k].racks ? s.whs[k] : { racks: {} });
   return s;
 }
 let store = migrateStore(loadStore());
-let curWh = (() => { try { const c = localStorage.getItem(CURK); return c && store.whs[c] ? c : 'bkk'; } catch (e) { return 'bkk'; } })();
-let state = store.whs[curWh];   /* state = ผังของคลังที่กำลังดู (store.whs[curWh]) */
-function setStore(s) { store = migrateStore(s); state = store.whs[curWh]; applyWh(); }
-function useWh(k) { curWh = k; state = store.whs[k]; try { localStorage.setItem(CURK, k); } catch (e) {} applyWh(); }
+let curWh = (() => { try { const c = localStorage.getItem(CURK); return ['bkk', 'tsg', 'all'].includes(c) ? c : 'bkk'; } catch (e) { return 'bkk'; } })();
+let state = store.whs[LAY];   /* state = ผังแล็ค (ใช้ชุดเดียว) */
+function setStore(s) { store = migrateStore(s); state = store.whs[LAY]; applyWh(); }
+function useWh(k) { curWh = k; try { localStorage.setItem(CURK, k); } catch (e) {} applyWh(); }
 function saveLocal() { const j = JSON.stringify(store); gmSet(KEY, j); try { localStorage.setItem(KEY, j); } catch (e) {} }
 function save() { saveLocal(); if (typeof cloudOn === 'function' && cloudOn()) schedulePush(); }
 
@@ -104,6 +105,37 @@ const lastSeg = k => k.split('.').pop().toLowerCase();
 const isNum = v => v !== null && v !== '' && v !== undefined && typeof v !== 'boolean' && !isNaN(Number(v));
 function firstKey(f, test) { for (const k in f) { if (isNum(f[k]) && test(k, lastSeg(k))) return k; } return null; }
 
+/* ---- หาจำนวนแยกคลังจากข้อมูลดิบอัตโนมัติ (ชื่อฟิลด์มี bkk/กทม/ทุ่งสง ฯลฯ หรือเป็นอาเรย์ของคลัง) ---- */
+const WRX = { bkk: /(bkk|bangkok|กรุงเทพ|กทม|จตุจักร|chatuchak)/i, tsg: /(tsg|thung[\s_-]?song|tungsong|ทุ่งสง|นครศรี)/i };
+const BADK = /(min|max|reorder|price|cost|lead|weight|width|height|length|rate|percent|discount)/i;
+function qOf(items) {   /* items [[key,val]] -> จำนวนคงเหลือ (ถ้ามี total ใช้ total ไม่งั้น available + reserved) */
+  let tot = null, av = null, gen = null, rs = 0;
+  for (const [k, v] of items) {
+    if (BADK.test(k)) continue;
+    if (/(total|on_?hand|balance|remain)/i.test(k)) tot = tot == null ? v : Math.max(tot, v);
+    else if (/(reserv|alloc|booked)/i.test(k)) rs += v;
+    else if (/avail/i.test(k)) { if (av == null) av = v; }
+    else if (/(qty|quantity|stock|count|amount)/i.test(k)) { if (gen == null) gen = v; }
+  }
+  if (tot != null) return tot;
+  const b = av != null ? av : gen; return b != null ? b + rs : null;
+}
+function detectWh(f) {
+  const out = {}, keys = Object.keys(f);
+  for (const wk in WRX) {
+    const rx = WRX[wk], it = [];
+    for (const k of keys) if (isNum(f[k]) && rx.test(k)) it.push([k.split('.').pop(), Number(f[k])]);   /* (ก) ชื่อฟิลด์ระบุคลัง เช่น stock_bkk */
+    let q = qOf(it);
+    if (q == null) for (const k of keys) {   /* (ข) อาเรย์ของคลัง: warehouses.0.name = "กทม." + warehouses.0.qty */
+      const v = f[k]; if (typeof v !== 'string' || !rx.test(v)) continue;
+      const pre = k.slice(0, k.lastIndexOf('.') + 1); if (!pre) continue;
+      const it2 = keys.filter(x => x.startsWith(pre) && !x.slice(pre.length).includes('.') && isNum(f[x])).map(x => [x.slice(pre.length), Number(f[x])]);
+      q = qOf(it2); if (q != null) break;
+    }
+    if (q != null) out[wk] = q;
+  }
+  return out;
+}
 function norm(p) {
   const f = flat(p), src = {};
   const sv = (...ks) => { for (const k of ks) { const v = f[k]; if (v !== undefined && v !== null && v !== '') return String(v); } return ''; };
@@ -130,8 +162,9 @@ function norm(p) {
   }
   if (img && !/^(https?:|data:|\/\/)/i.test(img)) img = location.origin + (img[0] === '/' ? '' : '/') + img;
   src.img = kI;
-  const qtyW = {};   /* จำนวนแยกคลัง (ถ้าตั้งชื่อฟิลด์ไว้ใน ⚙ ตั้งค่าคลัง) */
+  const qtyW = {};   /* จำนวนแยกคลัง: ตั้งชื่อฟิลด์เองใน ⚙ ก่อน ไม่งั้นตรวจจับอัตโนมัติ */
   for (const [wk] of WHS) { const path = store.qf && store.qf[wk]; if (!path) continue; let sum = 0, any = false; for (const kk of path.split(',')) { const v = f[kk.trim()]; if (isNum(v)) { sum += Number(v); any = true; } } if (any) qtyW[wk] = sum; }
+  { const dt = detectWh(f); for (const wk in dt) if (qtyW[wk] == null) qtyW[wk] = dt[wk]; }
   return { sku, spn, name, qty: isFinite(qty) ? qty : 0, qtyT: isFinite(qty) ? qty : 0, qtyW, min, max, img, _h: (sku + ' ' + spn + ' ' + name).toLowerCase(), _src: src };
 }
 function authHeaders() {
@@ -147,9 +180,10 @@ function indexParts(arr) {
   applyWh();
 }
 /* จำนวนของคลังที่กำลังดู: ถ้าตั้งฟิลด์แยกคลังไว้ใช้ค่านั้น ไม่งั้นเป็นยอดรวมทุกคลัง */
-function applyWh() { for (const p of parts) { const w = p.qtyW && p.qtyW[curWh]; p.qty = w != null ? w : (p.qtyT != null ? p.qtyT : p.qty); } }
-const qtyIn = (p, wk) => { const w = p.qtyW && p.qtyW[wk]; return w != null ? w : (p.qtyT != null ? p.qtyT : p.qty); };
-const whQtyOn = () => !!(store.qf && store.qf[curWh]) && parts.some(p => p.qtyW && p.qtyW[curWh] != null);
+function applyWh() { for (const p of parts) p.qty = qtyIn(p, curWh); }
+const qtyIn = (p, wk) => { if (wk === 'all') return p.qtyT != null ? p.qtyT : p.qty; const w = p.qtyW && p.qtyW[wk]; return w != null ? w : (p.qtyT != null ? p.qtyT : p.qty); };
+const hasWh = wk => parts.some(p => p.qtyW && p.qtyW[wk] != null);
+const whQtyOn = () => curWh !== 'all' && hasWh(curWh);   /* จำนวนที่แสดงอยู่ = เฉพาะคลังที่เลือก (ไม่ใช่ยอดรวม) */
 async function loadParts() {
   setStatus('กำลังโหลดข้อมูลสินค้า...');
   const hd = authHeaders(); let page = 1, pages = 1; const all = [], seen = new Set();
@@ -381,7 +415,7 @@ function addCodes(s, str) {
   const res = putCodes(s.r, s.t, s.slot, tokens);
   commit();
   const inp = $('#codeIn'); if (inp) inp.focus();
-  const zero = tokens.map(findPart).filter(p => p && p.qty <= 0).length;
+  const zero = tokens.map(findPart).filter(p => p && qtyIn(p, LAY) <= 0).length;
   toast((res.added ? 'เพิ่ม ' + res.added + ' รหัส' : 'ไม่มีรหัสที่เพิ่ม') + (res.dup ? ' · ซ้ำ ' + res.dup : '') + (res.bad.length ? ' · ไม่พบ: ' + res.bad.join(', ') : '') + (zero && state.autoEject !== false ? ' · ⚠ ' + zero + ' รหัสจำนวน 0 จะถูกดีดออกเมื่อรีเฟรชข้อมูล' : ''));
 }
 function removeCode(s, code) {
@@ -442,13 +476,13 @@ function importTable(text) {
 
 /* ---- ของหมด: ดีดออกจากชั้นอัตโนมัติ แต่จำตำแหน่งเดิมไว้ใน state.hist ---- */
 function autoEject() {
-  if (state.autoEject === false || !parts.length || !parts.some(p => p.qty > 0)) return 0;   /* กันกรณีอ่านจำนวนผิดทั้งระบบ (ทุกรหัสเป็น 0) */
+  if (state.autoEject === false || !parts.length || !parts.some(p => qtyIn(p, LAY) > 0)) return 0;   /* ดีดตามจำนวนของคลัง กทม. (คลังของผังนี้) ไม่ว่ากำลังดูจำนวนคลังไหน */   /* กันกรณีอ่านจำนวนผิดทั้งระบบ (ทุกรหัสเป็น 0) */
   const hist = state.hist = state.hist || {}, now = Date.now(); let n = 0;
   for (const l of [...locs()]) {
     const list = l.codes;
     for (let i = list.length - 1; i >= 0; i--) {
       const p = findPart(list[i]);
-      if (p && p.qty <= 0) { const code = list.splice(i, 1)[0]; hist[keyOf(code)] = { code, r: l.r, t: l.t, slot: l.slot || null, at: now }; n++; }
+      if (p && qtyIn(p, LAY) <= 0) { const code = list.splice(i, 1)[0]; hist[keyOf(code)] = { code, r: l.r, t: l.t, slot: l.slot || null, at: now }; n++; }
     }
   }
   if (n) save();
@@ -457,7 +491,7 @@ function autoEject() {
 function histOf(p) { return state.hist && state.hist[(p.sku || p.spn).toLowerCase()]; }
 function ejectedList() {   /* ที่ถูกดีดออกและยังไม่มีของ/ยังไม่ได้วางกลับ */
   const placed = placedKeys(), out = [];
-  for (const k in (state.hist || {})) { if (placed.has(k)) continue; const h = state.hist[k], p = findPart(h.code); out.push({ h, p, still: p ? p.qty <= 0 : true }); }
+  for (const k in (state.hist || {})) { if (placed.has(k)) continue; const h = state.hist[k], p = findPart(h.code); out.push({ h, p, still: p ? qtyIn(p, LAY) <= 0 : true }); }
   return out.sort((a, b) => b.h.at - a.h.at);
 }
 function* emptyBins() {   /* กล่องว่างตามลำดับ แล็ค > ชั้น > ล่างหน้า, ล่างหลัง, บนหน้า, บนหลัง > ตำแหน่ง */
@@ -474,7 +508,7 @@ function placeAt(code, loc) {   /* วางรหัสลงตำแหน่
   const T = getT(loc.r, loc.t); if (loc.slot && !T.bins[loc.slot]) T.bins[loc.slot] = [];
   const res = putCodes(loc.r, loc.t, loc.slot || null, [code]); return res.added > 0 || res.dup > 0;
 }
-const needPlace = () => { const placed = placedKeys(); return parts.filter(p => p.qty > 0 && !placed.has((p.sku || p.spn).toLowerCase())); };
+const needPlace = () => { const placed = placedKeys(); return parts.filter(p => qtyIn(p, LAY) > 0 && !placed.has((p.sku || p.spn).toLowerCase())); };
 function planAuto() {   /* แผนจัดลงอัตโนมัติ: กลับที่เดิมถ้ากล่องยังอยู่ ไม่งั้นลงกล่องว่างถัดไป */
   const empties = [...emptyBins()], used = new Set(), plan = [], left = [];
   for (const p of needPlace()) {
@@ -605,6 +639,8 @@ canvas{touch-action:none}
 #whSw{display:flex;gap:0;border:1px solid #33456b;border-radius:8px;overflow:hidden}
 #whSw button{border:0;border-radius:0;padding:6px 12px;background:#16213b;font-weight:600}
 #whSw button.on{background:#0e7490;color:#fff}
+#whSw .wl{padding:6px 8px;background:#0f1a30;color:#9fb0cc;font-size:12px;display:flex;align-items:center}
+#whSw button[data-wh=all].on{background:#475569}
 #whSw button[data-wh=tsg].on{background:#b45309}
 .no{color:#7f93b8;font-size:11px;font-weight:400}
 #left .it{content-visibility:auto;contain-intrinsic-size:auto 72px}
@@ -968,8 +1004,9 @@ function partCard(p, act, extra, no) {
 }
 function whBanner() {
   if (!parts.length) return '';
-  if (whQtyOn()) return `<div class="mut" style="margin-bottom:6px">🏭 ${WHN[curWh]} · จำนวนที่แสดง = เฉพาะคลังนี้</div>`;
-  return `<div class="banner" style="font-size:12px">🏭 <b>${WHN[curWh]}</b> · จำนวนที่แสดง = <b>ยอดรวมทั้ง 2 คลัง</b> (ระบบ hedongtech ยังไม่แยกจำนวนตามคลัง) <div class="row" style="margin:4px 0 0"><button data-act="whset">⚙ ตั้งค่าจำนวนแยกคลัง</button></div></div>`;
+  if (curWh === 'all') return `<div class="mut" style="margin-bottom:6px">🏭 จำนวนที่แสดง = <b>ยอดรวมทุกคลัง</b></div>`;
+  if (whQtyOn()) return `<div class="mut" style="margin-bottom:6px">🏭 จำนวนที่แสดง = เฉพาะ <b>${WHN[curWh]}</b></div>`;
+  return `<div class="banner" style="font-size:12px">🏭 ยังหาจำนวนของ <b>${WHN[curWh]}</b> ในข้อมูลไม่พบ ตัวเลขที่เห็นตอนนี้จึงเป็น <b>ยอดรวมทุกคลัง</b> (ระบบ hedongtech ยังไม่ส่งจำนวนแยกคลังมา หรือชื่อฟิลด์ที่ระบบรู้จักไม่ตรง) <div class="row" style="margin:4px 0 0"><button data-act="whset">⚙ ตั้งค่าจำนวนแยกคลัง</button><button data-act="diag">🔍 ตรวจข้อมูล</button></div></div>`;
 }
 function renderLeft() {
   const q = qv(), placed = placedKeys(); let h = whBanner();
@@ -977,9 +1014,9 @@ function renderLeft() {
     const found = []; for (const l of locs()) if (l.codes.some(matchQ)) found.push(l);
     h += `<h4>ลงตำแหน่งแล้ว (${found.length} ที่ตรง)</h4>` + found.slice(0, 40).map(l => `<div class="it sel" data-act="fly" data-r="${l.r}" data-t="${l.t}" data-slot="${l.slot || ''}"><div class="m"><b>${esc(locLabel(l))}</b><br><span class="mut">${esc(l.codes.filter(matchQ).join(', '))}</span></div></div>`).join('') + (found.length ? '' : '<div class="mut">ไม่มี</div>') + '<hr>';
   }
-  const un = parts.filter(p => !placed.has((p.sku || p.spn).toLowerCase())), total = un.length, needN = un.filter(p => p.qty > 0).length;
+  const un = parts.filter(p => !placed.has((p.sku || p.spn).toLowerCase())), total = un.length, needN = un.filter(p => qtyIn(p, LAY) > 0).length;
   let list = un;
-  if (fStock === 'in') list = un.filter(p => p.qty > 0); else if (fStock === 'out') list = un.filter(p => p.qty <= 0); else if (fStock === 'ej') list = un.filter(p => histOf(p));
+  if (fStock === 'in') list = un.filter(p => qtyIn(p, LAY) > 0); else if (fStock === 'out') list = un.filter(p => qtyIn(p, LAY) <= 0); else if (fStock === 'ej') list = un.filter(p => histOf(p));
   if (q) list = list.filter(p => p._h.includes(q));
   const shown = pgN ? list.slice(0, pgN) : list, so = v => `<option value="${v}"${pgN === v ? ' selected' : ''}>${v ? v + ' รายการ' : 'ทั้งหมด'}</option>`;
   h += `<h4>ยังไม่ลงตำแหน่ง (${total})</h4>`;
@@ -1002,7 +1039,7 @@ function itemCard(code) {
   if (!p) return `<div class="it"><div class="ph"></div><div class="m"><b>${esc(code)}</b> <span class="chip" style="background:#777">ไม่พบข้อมูล</span></div>${acts}</div>`;
   const s = status(p), mm = (p.min != null || p.max != null) ? `<br><span class="mut">Min ${p.min == null ? '-' : p.min} / Max ${p.max == null ? '-' : p.max}</span>` : '';
   return `<div class="it">${p.img ? `<img src="${esc(p.img)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}
-  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)}</span><br>จำนวน <b>${p.qty}</b> ชิ้น${whQtyOn() ? '' : ' <span class="mut">(รวมทุกคลัง)</span>'}${mm}</div>${acts}</div>`;
+  <div class="m"><b>${esc(p.sku || p.spn)}</b> <span class="chip" style="background:${hex(STAT[s].c)}">${STAT[s].t}</span><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)}</span><br>จำนวน <b>${p.qty}</b> ชิ้น${whQtyOn() ? ` <span class="mut">(${WHN[curWh]})</span>` : ' <span class="mut">(รวมทุกคลัง)</span>'}${mm}</div>${acts}</div>`;
 }
 function moveBanner() {
   return `<div class="banner">กำลังย้าย <b>${esc(moveSrc.code)}</b><br>คลิกกล่องปลายทางในผัง (หรือกดปุ่ม ST ในแผงแล็คเพื่อวางบนพื้นชั้น) <div class="row"><button data-act="cancelmove">ยกเลิกการย้าย</button></div></div>`;
@@ -1090,7 +1127,7 @@ function updateLockBtn() { const on = state.lockShelf !== false, b = $('#bLock')
 function renderAll() {
   renderWh(); renderBar(); renderLeft(); renderDetail(); updateAlertBtn();
   const me = $('#mEject'); if (me) me.textContent = 'ดีดของหมดออกจากชั้นอัตโนมัติ: ' + (state.autoEject === false ? 'ปิด' : 'เปิด');
-  if (parts.length) setStatus(WHN[curWh] + ' · ' + parts.length + ' รหัส · วางแล้ว ' + placedKeys().size);
+  if (parts.length) setStatus('จำนวน: ' + WHN[curWh] + ' · ' + parts.length + ' รหัส · วางแล้ว ' + placedKeys().size);
 }
 
 /* ======================================================================
@@ -1104,8 +1141,8 @@ function showHelp() {
    <li><b>ใส่รหัส</b> พิมพ์ SKU/SAP ในช่องขวามือ (มีรายการแนะนำพร้อมรูป) หรือคลิกรหัสจากแผงซ้าย กล่องหนึ่งใส่ได้หลายรหัส</li>
    <li>ระบบดึง <b>รูป ชื่อ จำนวน</b> จาก hedongtech.com ให้เอง ไม่ต้องกรอกจำนวน</li>
   </ol>
-  <b>🏭 สองคลัง (กทม. / ทุ่งสง)</b>
-  <div class="mut" style="font-size:13px;margin:4px 0 8px">ปุ่มสลับคลังอยู่แถบบนซ้าย ผังแล็คของแต่ละคลังแยกกัน รายการ "ยังไม่ลงตำแหน่ง" นับแยกต่อคลัง · ตอนนี้ hedongtech.com ยังไม่แยกจำนวนตามคลัง จำนวนที่เห็นจึงเป็นยอดรวมทั้ง 2 คลัง (มีป้ายเตือนที่แผงซ้าย) · เมื่อระบบมีฟิลด์แยกคลัง ตั้งที่ ⋯ → ⚙ ตั้งค่าจำนวนแยกคลัง</div>
+  <b>🏭 จำนวนตามคลัง (กทม. / ทุ่งสง / รวม)</b>
+  <div class="mut" style="font-size:13px;margin:4px 0 8px">ผังเป็นของคลัง กทม. ชุดเดียว ปุ่ม <b>จำนวน: กทม. | ทุ่งสง | รวม</b> ที่แถบบนใช้เลือกว่าจะแสดงจำนวนของคลังไหน (สีกล่อง ตัวเลข ⚠ เปลี่ยนตาม) · ระบบหาจำนวนแยกคลังจากข้อมูลเอง ถ้าหาไม่พบจะมีป้ายเตือนว่าเป็นยอดรวม และตั้งชื่อฟิลด์เองได้ที่ ⋯ → ⚙ ตั้งค่าจำนวนแยกคลัง · ของหมดถูกดีดออกตามจำนวนของคลัง กทม. เสมอ</div>
   <b>↩ ของหมด / ที่วางของ</b>
   <div class="mut" style="font-size:13px;margin:4px 0 8px">ของที่จำนวนเป็น 0 จะถูก <b>ดีดออกจากชั้นอัตโนมัติ</b> (ปิดได้ที่ ⋯) แต่ระบบจำไว้ว่าเคยอยู่ตรงไหน (แสดงใต้รหัสว่า "เคยอยู่ ...") ดูรายการทั้งหมดที่ปุ่ม ⚠ · ของที่มีของแต่ยังไม่มีที่วางจะขึ้นแถบเตือนที่แผงซ้าย กด 📍 เพื่อกำหนดที่ (ลงที่เดิม / กล่องว่างถัดไป / เลือกเอง) หรือกด จัดลงช่องว่างอัตโนมัติ</div>
   <b>📊 ส่งออก Excel</b>
@@ -1189,43 +1226,43 @@ function diagText() {
   lines.push('endpoint: /api/v1/parts', 'จำนวนรหัสทั้งหมด: ' + parts.length, 'มีจำนวน > 0: ' + parts.filter(p => p.qty > 0).length, 'มี Min: ' + parts.filter(p => p.min != null).length + ' / มี Max: ' + parts.filter(p => p.max != null).length, 'มีรูป: ' + parts.filter(p => p.img).length, '');
   if (f) lines.push('ฟิลด์ที่ใช้ (รายการแรก):', ' จำนวน ← ' + (f._src.qty || 'ไม่พบ'), ' Min ← ' + (f._src.min || 'ไม่พบ'), ' Max ← ' + (f._src.max || 'ไม่พบ'), ' รูป ← ' + (f._src.img || 'ไม่พบ'), '');
   const ks = rawFirst ? flat(rawFirst) : {};
+  lines.push('จำนวนแยกคลังที่ตรวจพบ (รายการแรก): ' + JSON.stringify(detectWh(ks)) + ' · ตั้งเอง: ' + JSON.stringify(store.qf || {}));
   lines.push('ข้อมูลดิบรายการแรก (ฟิลด์ทั้งหมด):'); Object.keys(ks).slice(0, 80).forEach(k => lines.push(' ' + k + ' = ' + String(ks[k]).slice(0, 70)));
   return lines.join('\n');
 }
 function showDiag() { modal(`<h3>ตรวจข้อมูลที่ดึงมา</h3><div class="mut">ถ้าจำนวน รูป หรือ Min/Max ไม่ตรง ให้กดคัดลอกแล้วส่งให้ผู้พัฒนาปรับ</div><div class="row"><button class="pri" data-act="copydiag">คัดลอก</button><button data-act="closemodal">ปิด</button></div><pre>${esc(diagText())}</pre>`); }
-function xlsxRows(wk, inclUn) {   /* ตารางส่งออกของคลัง wk: SKU · NAME · SAP CODE · QTY · ชั้นที่วาง ... */
-  const S = store.whs[wk], rows = [['SKU', 'NAME', 'SAP CODE', 'QTY', 'ชั้นที่วาง', 'กล่อง', 'คลัง', 'สถานะ', 'เคยอยู่ที่', 'ที่มาของ QTY']];
-  const per = !!(store.qf && store.qf[wk]) && parts.some(p => p.qtyW && p.qtyW[wk] != null), src = per ? 'เฉพาะ' + WHN[wk] : 'รวมทุกคลัง';
-  const ord = { LF: 0, LB: 1, UF: 2, UB: 3 }, placed = new Set(), body = [];
-  for (const l of locs(S)) for (const c of l.codes) {
-    const p = findPart(c); placed.add(keyOf(c)); const q = p ? qtyIn(p, wk) : '';
-    body.push([+l.r, l.t, l.slot ? ord[l.slot.slice(0, 2)] * 10 + (+l.slot.slice(2)) : -1, [p ? p.sku || p.spn : c, p ? p.name : '', p ? p.spn : '', q, 'FL' + l.r + '-ST' + pad2(l.t), l.slot ? slotName(l.slot) + ' (' + l.slot + ')' : 'พื้นชั้น (ไม่มีกล่อง)', WHN[wk], p ? STAT[status(p, q)].t : 'ไม่พบข้อมูล', '', src]]);
+function xlsxRows(qw, inclUn) {   /* ตารางส่งออก: SKU · NAME · SAP CODE · QTY(ของคลัง qw) · ชั้นที่วาง ... + QTY ทุกคลัง */
+  const rows = [['SKU', 'NAME', 'SAP CODE', 'QTY', 'ชั้นที่วาง', 'กล่อง', 'QTY นับจาก', 'สถานะ', 'เคยอยู่ที่', 'QTY กทม.', 'QTY ทุ่งสง', 'QTY รวม']];
+  const src = qw === 'all' || !hasWh(qw) ? 'รวมทุกคลัง' : WHN[qw], ord = { LF: 0, LB: 1, UF: 2, UB: 3 }, placed = new Set(), body = [];
+  const w3 = p => [hasWh('bkk') ? qtyIn(p, 'bkk') : '', hasWh('tsg') ? qtyIn(p, 'tsg') : '', qtyIn(p, 'all')];
+  for (const l of locs()) for (const c of l.codes) {
+    const p = findPart(c); placed.add(keyOf(c)); const q = p ? qtyIn(p, qw) : '';
+    body.push([+l.r, l.t, l.slot ? ord[l.slot.slice(0, 2)] * 10 + (+l.slot.slice(2)) : -1, [p ? p.sku || p.spn : c, p ? p.name : '', p ? p.spn : '', q, 'FL' + l.r + '-ST' + pad2(l.t), l.slot ? slotName(l.slot) + ' (' + l.slot + ')' : 'พื้นชั้น (ไม่มีกล่อง)', src, p ? STAT[status(p, q)].t : 'ไม่พบข้อมูล', '', ...(p ? w3(p) : ['', '', ''])]]);
   }
   body.sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]).forEach(x => rows.push(x[3]));
   if (inclUn) for (const p of parts) {
-    const k = (p.sku || p.spn).toLowerCase(); if (placed.has(k)) continue; const q = qtyIn(p, wk), h = S.hist && S.hist[k];
-    rows.push([p.sku || p.spn, p.name, p.spn, q, '', '', WHN[wk], q > 0 ? 'มีของ แต่ยังไม่ได้วางในชั้น' : (h ? 'หมด · ถูกดีดออกจากชั้น' : 'ไม่มีของ · ยังไม่ได้วาง'), h ? locLabel(h) : '', src]);
+    const k = (p.sku || p.spn).toLowerCase(); if (placed.has(k)) continue; const q = qtyIn(p, qw), h = state.hist && state.hist[k];
+    rows.push([p.sku || p.spn, p.name, p.spn, q, '', '', src, q > 0 ? 'มีของ แต่ยังไม่ได้วางในชั้น' : (h ? 'หมด · ถูกดีดออกจากชั้น' : 'ไม่มีของ · ยังไม่ได้วาง'), h ? locLabel(h) : '', ...w3(p)]);
   }
   return rows;
 }
 function showXlsx() {
   modal(`<h3>📊 ส่งออก Excel (.xlsx)</h3>
-  <label class="f">คลัง</label><select id="xlW"><option value="cur">${WHN[curWh]} (ที่กำลังดู)</option><option value="all">ทั้ง 2 คลัง (แยกชีต)</option></select>
+  <label class="f">QTY นับจากคลัง</label><select id="xlW">${[...WHS, ['all', 'รวม']].map(([k]) => `<option value="${k}"${k === curWh ? ' selected' : ''}>${WHN[k]}${k === curWh ? ' (ที่กำลังดู)' : ''}</option>`).join('')}</select>
   <label class="f" style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="xlU" checked style="width:auto"> รวมรายการที่ยังไม่ได้ลงชั้น / หมดแล้วถูกดีดออก (ช่องชั้นเว้นว่าง)</label>
-  <div class="mut" style="font-size:13px">คอลัมน์: SKU · NAME · SAP CODE · QTY · ชั้นที่วาง · กล่อง · คลัง · สถานะ · เคยอยู่ที่ · ที่มาของ QTY${whQtyOn() ? '' : '<br>⚠ ตอนนี้ QTY = ยอดรวมทั้ง 2 คลัง (ระบบยังไม่แยกคลัง) ไฟล์จะระบุไว้ในคอลัมน์ท้าย'}</div>
+  <div class="mut" style="font-size:13px">คอลัมน์: SKU · NAME · SAP CODE · QTY · ชั้นที่วาง · กล่อง · QTY นับจาก · สถานะ · เคยอยู่ที่ · QTY กทม. · QTY ทุ่งสง · QTY รวม${hasWh('bkk') ? '' : '<br>⚠ ยังหาจำนวนแยกคลังไม่พบ QTY จึงเป็นยอดรวมทุกคลัง (ระบุไว้ในคอลัมน์ "QTY นับจาก")'}</div>
   <div class="row" style="margin-top:12px"><button class="pri big" data-act="doxlsx">ดาวน์โหลด .xlsx</button><button class="big" data-act="closemodal">ปิด</button></div>`);
 }
 function doXlsx() {
   if (!parts.length) { toast('ยังไม่มีข้อมูลสินค้า กดรีเฟรชข้อมูลก่อน'); return; }
-  const wks = $('#xlW').value === 'all' ? WHS.map(w => w[0]) : [curWh], inc = $('#xlU').checked;
-  const sheets = wks.map(wk => ({ name: WHN[wk], rows: xlsxRows(wk, inc), widths: [18, 46, 18, 9, 13, 26, 13, 28, 34, 16] }));
-  download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.xlsx', makeXlsx(sheets), 'application/octet-stream');
-  closeModal(); toast('ส่งออก Excel แล้ว (' + sheets.map(s => s.rows.length - 1 + ' แถว').join(' + ') + ')');
+  const qw = $('#xlW').value, rows = xlsxRows(qw, $('#xlU').checked);
+  download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.xlsx', makeXlsx([{ name: 'ตำแหน่งอะไหล่', rows, widths: [18, 46, 18, 9, 13, 26, 16, 28, 34, 11, 11, 11] }]), 'application/octet-stream');
+  closeModal(); toast('ส่งออก Excel แล้ว (' + (rows.length - 1) + ' แถว)');
 }
 function showWhSet() {
   const ks = rawFirst ? flat(rawFirst) : {}, nk = Object.keys(ks).filter(k => isNum(ks[k])), qf = store.qf || {};
-  modal(`<h3>⚙ ตั้งค่าจำนวนแยกคลัง</h3>
-  <div class="mut" style="font-size:13px;line-height:1.6">ตอนนี้ hedongtech.com ยังไม่แยกจำนวนตามคลัง ตัวเลขในผังจึงเป็น <b>ยอดรวมทั้ง 2 คลัง</b><br>เมื่อระบบมีฟิลด์จำนวนแยกคลัง ให้ใส่ชื่อฟิลด์ของแต่ละคลังที่นี่ (ดูชื่อฟิลด์ได้ที่ ⋯ → ตรวจข้อมูลที่ดึงมา) · ใส่หลายฟิลด์คั่นด้วย <code>,</code> จะนำมารวมกัน · เว้นว่าง = ใช้ยอดรวม</div>
+  modal(`<h3>⚙ ตั้งค่าจำนวนแยกคลัง</h3><div class="mut" style="font-size:13px">ตรวจพบอัตโนมัติ: กทม. ${hasWh('bkk') ? '✅' : '❌'} · ทุ่งสง ${hasWh('tsg') ? '✅' : '❌'}</div>
+  <div class="mut" style="font-size:13px;line-height:1.6">ระบบจะพยายามหาจำนวนแยกคลังจากข้อมูลเองก่อน (ชื่อฟิลด์ที่มี bkk / กทม / ทุ่งสง ฯลฯ) ถ้าหาไม่พบ ตัวเลขจะเป็น <b>ยอดรวมทั้ง 2 คลัง</b><br>ถ้ารู้ชื่อฟิลด์จำนวนของแต่ละคลัง ให้ใส่ที่นี่ (ดูชื่อฟิลด์ได้ที่ ⋯ → ตรวจข้อมูลที่ดึงมา) · ใส่หลายฟิลด์คั่นด้วย <code>,</code> จะนำมารวมกัน · เว้นว่าง = ใช้ยอดรวม</div>
   <label class="f">ฟิลด์จำนวนของ ${WHN.bkk}</label><input id="qfBkk" type="text" list="nkl" value="${esc(qf.bkk || '')}" placeholder="เช่น stock_bkk" ${IS_WEB ? 'disabled' : ''}>
   <label class="f">ฟิลด์จำนวนของ ${WHN.tsg}</label><input id="qfTsg" type="text" list="nkl" value="${esc(qf.tsg || '')}" placeholder="เช่น stock_tsg" ${IS_WEB ? 'disabled' : ''}>
   <datalist id="nkl">${nk.map(k => `<option value="${esc(k)}">${esc(k)} = ${esc(ks[k])}</option>`).join('')}</datalist>
@@ -1239,10 +1276,10 @@ async function saveWhSet() {
 }
 function showWhere(k) {
   const p = findPart(k); if (!p) return;
-  if (!rackIdx().length) { toast(WHN[curWh] + 'ยังไม่มีแล็ค สร้างแล็คก่อน'); return; }
+  if (!rackIdx().length) { toast('ยังไม่มีแล็ค สร้างแล็คก่อน'); return; }
   const code = p.sku || p.spn, h = histOf(p), nb = emptyBins().next().value, d0 = nb || { r: rackIdx()[0], t: 1, slot: 'LF1' };
   const so = ['LF', 'LB', 'UF', 'UB'].map(g => [...Array(N)].map((_, i) => `<option value="${g + (i + 1)}"${d0.slot === g + (i + 1) ? ' selected' : ''}>${GNAME[g]} ตำแหน่ง ${i + 1} (${g + (i + 1)})</option>`).join('')).join('');
-  modal(`<h3>📍 กำหนดที่วาง · ${WHN[curWh]}</h3>
+  modal(`<h3>📍 กำหนดที่วาง</h3>
   <div class="it">${p.img ? `<img src="${esc(p.img)}" referrerpolicy="no-referrer">` : '<div class="ph"></div>'}<div class="m"><b>${esc(code)}</b><br>${esc(p.name)}<br><span class="mut">${esc(p.spn)} · จำนวน ${p.qty}</span></div></div>
   ${h && state.racks[h.r] ? `<div class="row"><button class="pri" data-act="dowhere" data-mode="hist" data-k="${esc(code)}">↩ ลงที่เดิม: ${esc(locLabel(h))}</button></div>` : ''}
   ${nb ? `<div class="row"><button data-act="dowhere" data-mode="next" data-k="${esc(code)}">▶ ลงกล่องว่างถัดไป: ${esc(locLabel(nb))}</button></div>` : '<div class="mut">ไม่มีกล่องว่างเหลือ เลือกตำแหน่งเองด้านล่าง (ลงกล่องที่มีรหัสอื่นอยู่แล้ว หรือพื้นชั้นก็ได้)</div>'}
@@ -1253,17 +1290,11 @@ function showWhere(k) {
 }
 const tierOpts = (r, s) => { let o = ''; for (let t = 1; t <= state.racks[r].tiers; t++) o += `<option value="${t}"${t === s ? ' selected' : ''}>ST${pad2(t)}</option>`; return o; };
 function afterParts() { const n = autoEject(); if (n) toast('ของหมด ' + n + ' รายการ ถูกดีดออกจากชั้นแล้ว (จำตำแหน่งเดิมไว้ ดูที่ปุ่ม ⚠)'); return n; }
-function switchWh(k) {
-  if (k === curWh || !store.whs[k]) return;
-  if (layoutMode) setLayout(false); moveSrc = null; sel = null; useWh(k); ensurePos();
-  if (parts.length) afterParts();
-  if (glReady) { makeGrid(); build(); fitAll(); tg.copy(tgG); rad = radG; }
-  updateLockBtn(); renderAll(); toast('สลับเป็น ' + WHN[k]);
-}
-function renderWh() { $('#whSw').innerHTML = WHS.map(([k, n]) => `<button data-act="wh" data-wh="${k}" class="${k === curWh ? 'on' : ''}" title="${WHN[k]}">${n}</button>`).join(''); }
+function switchWh(k) { if (k === curWh) return; useWh(k); build(); renderAll(); toast('แสดงจำนวนของ ' + WHN[k] + (k !== 'all' && !hasWh(k) ? ' (ยังหาจำนวนแยกคลังไม่พบ — ยังเป็นยอดรวม)' : '')); }
+function renderWh() { $('#whSw').innerHTML = '<span class="wl">จำนวน</span>' + [...WHS, ['all', 'รวม']].map(([k, n]) => `<button data-act="wh" data-wh="${k}" class="${k === curWh ? 'on' : ''}" title="แสดงจำนวนของ ${WHN[k]}">${n}</button>`).join(''); }
 function download(name, data, type) { const a = document.createElement('a'); a.href = URL.createObjectURL(data instanceof Blob ? data : new Blob([data], { type })); a.download = name; root.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000); }
 function exportCsv() {
-  const rows = [['คลัง', 'แล็ค', 'ชั้น', 'กล่อง', 'รหัส', 'ชื่อ', 'SAP', 'จำนวน']];
+  const rows = [['จำนวนนับจาก', 'แล็ค', 'ชั้น', 'กล่อง', 'รหัส', 'ชื่อ', 'SAP', 'จำนวน']];
   for (const l of locs()) for (const c of l.codes) { const p = findPart(c); rows.push([WHN[curWh], l.r, l.t, l.slot || '-', c, p ? p.name : '', p ? p.spn : '', p ? p.qty : '']); }
   download('warehouse-locations-' + new Date().toISOString().slice(0, 10) + '.csv', '\ufeff' + rows.map(r => r.map(x => '"' + String(x).replace(/"/g, '""') + '"').join(',')).join('\r\n'), 'text/csv');
 }
